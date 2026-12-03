@@ -1,0 +1,22 @@
+name: jugnu-arts-backend
+
+services:
+  jugnu-arts-backend:
+    image: jugnu-arts-backend:prod
+    container_name: jugnu-arts-backend
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "5004:4001"
+    env_file:
+      - .env
+    restart: unless-stopped
+    networks:
+      jugnu-arts-backend-net:
+        aliases:
+          - jugnu-arts-backend
+
+networks:
+  jugnu-arts-backend-net:
+    name: jugnu-arts-backend-net
