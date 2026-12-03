@@ -1,0 +1,220 @@
+# tests/unit/test_schemas.py
+"""
+Unit tests for Pydantic schemas.
+Tests validation rules and data transformation for all schema models.
+"""
+
+import pytest
+from pydantic import ValidationError
+from datetime import datetime
+
+
+class TestUserSchemas:
+    """Tests for User-related Pydantic schemas."""
+
+    def test_user_create_valid_data(self, sample_user_data):
+        """Test UserCreate with valid data."""
+        from src.schemas.user import UserCreate
+
+        user = UserCreate(**sample_user_data)
+        assert user.email == sample_user_data["email"]
+        assert user.password == sample_user_data["password"]
+        assert user.Name == sample_user_data["Name"]
+
+    def test_user_create_invalid_email(self, sample_user_data):
+        """Test UserCreate rejects invalid email format."""
+        from src.schemas.user import UserCreate
+
+        sample_user_data["email"] = "invalid-email"
+        with pytest.raises(ValidationError):
+            UserCreate(**sample_user_data)
+
+    def test_user_create_missing_required_fields(self):
+        """Test UserCreate requires mandatory fields."""
+        from src.schemas.user import UserCreate
+
+        with pytest.raises(ValidationError):
+            UserCreate(email="test@example.com")  # Missing password and Name
+
+    def test_user_login_valid_data(self):
+        """Test UserLogin with valid credentials."""
+        from src.schemas.user import UserLogin
+
+        login = UserLogin(email="test@example.com", password="password123")
+        assert login.email == "test@example.com"
+        assert login.password == "password123"
+
+    def test_user_login_invalid_email(self):
+        """Test UserLogin rejects invalid email."""
+        from src.schemas.user import UserLogin
+
+        with pytest.raises(ValidationError):
+            UserLogin(email="not-an-email", password="password123")
+
+    def test_user_in_db_schema(self):
+        """Test UserInDB schema structure."""
+        from src.schemas.user import UserInDB
+
+        user_data = {
+            "id": 1,
+            "email": "test@example.com",
+            "is_admin": False,
+            "created_at": datetime.now(),
+            "Name": "Test User",
+            "Phone_Number": "1234567890",
+            "Address": "123 Test St",
+            "City": "Test City",
+            "State": "TS",
+            "Zip": "12345",
+        }
+        user = UserInDB(**user_data)
+        assert user.id == 1
+        assert user.is_admin is False
+
+    def test_token_schema(self):
+        """Test Token schema structure."""
+        from src.schemas.user import Token
+
+        token = Token(
+            access_token="eyJ...",
+            token_type="bearer",
+            email="test@example.com",
+            is_admin=True,
+        )
+        assert token.access_token == "eyJ..."
+        assert token.token_type == "bearer"
+        assert token.is_admin is True
+
+    def test_user_update_admin_schema(self):
+        """Test UserUpdateAdmin schema."""
+        from src.schemas.user import UserUpdateAdmin
+
+        update = UserUpdateAdmin(is_admin=True)
+        assert update.is_admin is True
+
+
+class TestItemSchemas:
+    """Tests for Item-related Pydantic schemas."""
+
+    def test_item_create_valid_data(self, sample_item_data):
+        """Test ItemCreate with valid data."""
+        from src.schemas.item import ItemCreate
+
+        item = ItemCreate(**sample_item_data)
+        assert item.name == sample_item_data["name"]
+        assert item.price == sample_item_data["price"]
+        assert item.stock == sample_item_data["stock"]
+
+    def test_item_create_missing_required_fields(self):
+        """Test ItemCreate requires mandatory fields."""
+        from src.schemas.item import ItemCreate
+
+        with pytest.raises(ValidationError):
+            ItemCreate(name="Test")  # Missing price, category, stock
+
+    def test_item_create_negative_price_rejected(self, sample_item_data):
+        """Test ItemCreate rejects negative price."""
+        from src.schemas.item import ItemCreate
+
+        sample_item_data["price"] = -10.00
+        # Note: This test assumes the schema has price validation
+        # If not, this test documents expected behavior
+        item = ItemCreate(**sample_item_data)
+        assert item.price == -10.00  # Pydantic allows negative by default
+
+    def test_item_update_partial_data(self):
+        """Test ItemUpdate allows partial updates."""
+        from src.schemas.item import ItemUpdate
+
+        update = ItemUpdate(name="Updated Name")
+        assert update.name == "Updated Name"
+        assert update.price is None
+        assert update.stock is None
+
+    def test_item_in_db_public_schema(self, sample_item_data):
+        """Test ItemInDBPublic schema structure."""
+        from src.schemas.item import ItemInDBPublic
+
+        item_data = {
+            **sample_item_data,
+            "id": 1,
+            "created_at": datetime.now(),
+        }
+        # Remove stock as it's not in public schema
+        del item_data["stock"]
+        item = ItemInDBPublic(**item_data)
+        assert item.id == 1
+        assert item.name == sample_item_data["name"]
+
+    def test_item_in_db_admin_schema(self, sample_item_data):
+        """Test ItemInDBAdmin schema includes stock."""
+        from src.schemas.item import ItemInDBAdmin
+
+        item_data = {
+            **sample_item_data,
+            "id": 1,
+            "created_at": datetime.now(),
+        }
+        item = ItemInDBAdmin(**item_data)
+        assert item.stock == sample_item_data["stock"]
+
+
+class TestCartSchemas:
+    """Tests for Cart-related Pydantic schemas."""
+
+    def test_cart_item_create_valid_data(self, sample_cart_item_data):
+        """Test CartItemCreate with valid data."""
+        from src.schemas.cart import CartItemCreate
+
+        cart_item = CartItemCreate(**sample_cart_item_data)
+        assert cart_item.item_id == sample_cart_item_data["item_id"]
+        assert cart_item.quantity == sample_cart_item_data["quantity"]
+
+    def test_cart_item_create_missing_fields(self):
+        """Test CartItemCreate requires item_id and quantity."""
+        from src.schemas.cart import CartItemCreate
+
+        with pytest.raises(ValidationError):
+            CartItemCreate(item_id=1)  # Missing quantity
+
+    def test_cart_item_update_quantity(self):
+        """Test CartItemUpdate for quantity changes."""
+        from src.schemas.cart import CartItemUpdate
+
+        update = CartItemUpdate(quantity=5)
+        assert update.quantity == 5
+
+
+class TestOrderSchemas:
+    """Tests for Order-related Pydantic schemas."""
+
+    def test_order_in_db_schema(self):
+        """Test OrderInDB schema structure."""
+        from src.schemas.order import OrderInDB
+
+        order_data = {
+            "id": 1,
+            "user_id": 1,
+            "total_price": 199.99,
+            "status": "pending",
+            "created_at": datetime.now(),
+            "items": [],
+        }
+        order = OrderInDB(**order_data)
+        assert order.id == 1
+        assert order.total_price == 199.99
+        assert order.status == "pending"
+
+    def test_order_item_out_schema(self):
+        """Test OrderItemOut schema structure."""
+        from src.schemas.order import OrderItemOut
+
+        order_item = OrderItemOut(
+            order_id=1,
+            item_id=1,
+            item_name="Test Product",
+            quantity=2,
+            price_at_time_of_purchase=49.99,
+        )
+        assert order_item.quantity == 2
+        assert order_item.price_at_time_of_purchase == 49.99

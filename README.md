@@ -2,27 +2,39 @@
 
 
 
-## Getting started
+## Repository
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+`http://gitlab.internal-aumble.com/customer/creating-decore/jugnu-arts-backend.git`
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+## Run locally with Docker Compose
 
-## Add your files
+Create a `.env` file containing the required PostgreSQL and JWT settings, then run:
 
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+```sh
+docker compose up --build
+```
+
+Swagger UI is available locally at `http://127.0.0.1:5004/docs`. For direct production access, use `http://<SERVER_IP>:5004/docs`. The container listens on port `4001`.
+
+## PostgreSQL provisioning
+
+An authorized PostgreSQL administrator must provision the dedicated `jugnuarts` database and `jugnuartsadmin` role before deploying the backend. Connect to the `postgres` maintenance database as the DBA and execute [`scripts/provision_postgres.sql`](./scripts/provision_postgres.sql) only after confirming neither resource already exists. The script creates a non-superuser role without `CREATEDB` and creates the database owned by that role. Then set the role password interactively in psql with `\password jugnuartsadmin`; the password is not stored in this repository. The application never creates roles or databases. If an administrator temporarily grants `CREATEDB`, revoke it after provisioning with `ALTER ROLE jugnuartsadmin NOCREATEDB`.
+
+Set `DATABASE_URL` in the untracked local `.env` for development or in GitLab project **Settings > CI/CD > Variables** for deployment. In GitLab, mark it **Protected** and **Masked**. The URL must use the `postgresql+asyncpg` driver and the dedicated `jugnuarts` database. Never commit a real `.env` or put credentials in `alembic.ini`.
+
+The image applies Alembic migrations before starting Uvicorn. The deployment job performs a `SELECT 1` connectivity check before migration or container replacement. Application startup does not create a default administrator account.
+
+## Push to GitLab
 
 ```
-cd existing_repo
-git remote add origin http://gitlab.internal-aumble.com/customer/jugnu-arts/jugnu-arts/jugnu-arts-backend.git
+git remote add origin http://gitlab.internal-aumble.com/customer/creating-decore/jugnu-arts-backend.git
 git branch -M main
-git push -uf origin main
+git push -u origin main
 ```
 
 ## Integrate with your tools
 
-- [ ] [Set up project integrations](http://gitlab.internal-aumble.com/customer/jugnu-arts/jugnu-arts/jugnu-arts-backend/-/settings/integrations)
+- [ ] [Set up project integrations](http://gitlab.internal-aumble.com/customer/creating-decore/jugnu-arts-backend/-/settings/integrations)
 
 ## Collaborate with your team
 
