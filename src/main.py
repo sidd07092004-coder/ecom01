@@ -22,6 +22,9 @@ origins = [
     "https://memory.netbird.cloud:4001",
     "http://jugnuarts.aumbl.com",
     "https://jugnuarts.aumbl.com",
+    "http://api-jugnu.aumbl.com",
+    "https://api-jugnu.aumbl.com"
+
 ]
 
 app.add_middleware(
