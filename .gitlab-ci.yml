@@ -1,0 +1,78 @@
+stages:
+  - build-and-deploy
+
+jugnu-arts-backend-build-and-deploy:
+  stage: build-and-deploy
+  image: docker:29.3.1
+  variables:
+    CONTAINER_NAME: "jugnu-arts-backend"
+    IMAGE_NAME: "jugnu-arts-backend"
+    HOST_PORT: "5004"
+    CONTAINER_PORT: "4001"
+    NETWORK_NAME: "jugnu-arts-backend-net"
+    NETWORK_ALIAS: "jugnu-arts-backend"
+    BACKEND_CONTEXT: "."
+    BACKEND_DOCKERFILE: "Dockerfile"
+    DOCKER_HOST: "unix:///var/run/docker.sock"
+
+  before_script:
+    # Configure DATABASE_URL as a protected and masked GitLab CI/CD variable.
+    - 'test -n "${DATABASE_URL:-}" || { echo "FATAL: DATABASE_URL missing"; exit 1; }'
+    - 'test -n "${JWT_SECRET_KEY:-}" || { echo "FATAL: JWT_SECRET_KEY missing"; exit 1; }'
+    - 'test -n "${JWT_ALGORITHM:-}" || { echo "FATAL: JWT_ALGORITHM missing"; exit 1; }'
+
+  script:
+    - docker network inspect "${NETWORK_NAME}" >/dev/null 2>&1 || docker network create "${NETWORK_NAME}"
+    - docker build -t "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" -f "${BACKEND_DOCKERFILE}" "${BACKEND_CONTEXT}"
+    - |
+      docker run --rm -i --network "${NETWORK_NAME}" -e DATABASE_URL "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" python - <<'PY'
+      import asyncio
+      import os
+      from sqlalchemy import text
+      from sqlalchemy.ext.asyncio import create_async_engine
+
+      async def check_database():
+          engine = create_async_engine(os.environ["DATABASE_URL"])
+          try:
+              async with engine.connect() as connection:
+                  await connection.execute(text("SELECT 1"))
+          finally:
+              await engine.dispose()
+
+      asyncio.run(check_database())
+      print("Database connectivity check passed.")
+      PY
+    - docker run --rm --network "${NETWORK_NAME}" -e DATABASE_URL "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" alembic upgrade head
+    - docker rm -f "${CONTAINER_NAME}" || true
+    - >
+      docker run -d
+      --name "${CONTAINER_NAME}"
+      --restart unless-stopped
+      --network "${NETWORK_NAME}"
+      --network-alias "${NETWORK_ALIAS}"
+      -p "${HOST_PORT}:${CONTAINER_PORT}"
+      -e DATABASE_URL
+      -e JWT_SECRET_KEY
+      -e JWT_ALGORITHM
+      -e "ACCESS_TOKEN_EXPIRE_MINUTES=${ACCESS_TOKEN_EXPIRE_MINUTES:-14400}"
+      "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}"
+      uvicorn src.main:app --host 0.0.0.0 --port 4001
+    - |
+      for i in $(seq 1 30); do
+        if docker exec "${CONTAINER_NAME}" python -c 'from urllib.request import urlopen; urlopen("http://127.0.0.1:4001/docs", timeout=3).read()'; then
+          echo "Backend container is responding!"
+          exit 0
+        fi
+        echo "Waiting for backend (attempt ${i}/30) ..."
+        sleep 2
+      done
+      echo "FATAL: backend container did not become ready"
+      docker logs --tail 100 "${CONTAINER_NAME}" || true
+      exit 1
+
+  only:
+    refs:
+      - main
+
+  tags:
+    - docker-prod-pve3

@@ -1,0 +1,121 @@
+# src/routers/orders.py
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, delete
+from typing import List
+from ..database import get_db
+from ..models.order import Order, OrderItem
+from ..models.cart import CartItem
+from ..models.user import User
+from ..schemas.order import OrderInDB
+from ..dependencies import get_current_user
+from ..models.item import Item
+
+router = APIRouter(prefix="/orders", tags=["Orders"])
+
+@router.post("/", response_model=OrderInDB, status_code=status.HTTP_201_CREATED)
+async def place_order(
+    current_user: User = Depends(get_current_user), 
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Creates a new order from the user's current cart.
+    """
+    # Fetch all items from the user's cart
+    cart_items_query = select(CartItem).where(CartItem.user_id == current_user.id)
+    result = await db.execute(cart_items_query)
+    cart_items = result.scalars().all()
+    
+    if not cart_items:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cart is empty, cannot place an order"
+        )
+
+    total_price = 0.0
+    
+    # Create a new order object and add it to the session
+    new_order = Order(user_id=current_user.id)
+    db.add(new_order)
+    # Flush the session to assign an ID to the new_order before committing
+    await db.flush()
+
+    order_items_to_add = []
+    
+    # Process each cart item to create an order item
+    for cart_item in cart_items:
+        item_query = select(Item).where(Item.id == cart_item.item_id)
+        result = await db.execute(item_query)
+        db_item = result.scalars().first()
+
+        if not db_item:
+            # If a product in the cart no longer exists, it cannot be purchased
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Item with ID {cart_item.item_id} not found"
+            )
+        
+        # Calculate total price and create an order item
+        item_total = db_item.price * cart_item.quantity
+        total_price += item_total
+        
+        new_order_item = OrderItem(
+            order_id=new_order.id, # Explicitly link to the new order's ID
+            item_id=cart_item.item_id,
+            quantity=cart_item.quantity,
+            price_at_time_of_purchase=db_item.price
+        )
+        order_items_to_add.append(new_order_item)
+    
+    # Add all new order items to the session in a single batch
+    db.add_all(order_items_to_add)
+
+    # Update the total price on the order object
+    new_order.total_price = total_price
+    
+    # Delete items from the cart after placing the order
+    delete_cart_query = delete(CartItem).where(CartItem.user_id == current_user.id)
+    await db.execute(delete_cart_query)
+
+    await db.commit()
+    await db.refresh(new_order)
+
+    return new_order
+
+@router.get("/", response_model=List[OrderInDB])
+async def get_my_orders(
+    current_user: User = Depends(get_current_user), 
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Retrieves all past orders for the authenticated user.
+    """
+    query = select(Order).where(Order.user_id == current_user.id).order_by(Order.created_at.desc())
+    result = await db.execute(query)
+    orders = result.scalars().all()
+    
+    return orders
+
+@router.get("/{order_id}", response_model=OrderInDB)
+async def get_order_by_id(
+    order_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Retrieves a specific order by its ID for the authenticated user.
+    """
+    query = select(Order).where(
+        (Order.id == order_id) & (Order.user_id == current_user.id)
+    )
+    result = await db.execute(query)
+    order = result.scalars().first()
+
+    if not order:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found"
+        )
+    
+    return order
