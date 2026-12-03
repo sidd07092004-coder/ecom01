@@ -20,10 +20,8 @@ origins = [
     "https://memory.netbird.cloud:3000",
     "http://memory.netbird.cloud:4001",
     "https://memory.netbird.cloud:4001",
-    "http://ekhundred.com",
-    "https://ekhundred.com",
-    "http://www.ekhundred.com",
-    "https://www.ekhundred.com",
+    "http://jugnuarts.aumbl.com",
+    "https://jugnuarts.aumbl.com",
 ]
 
 app.add_middleware(
