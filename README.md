@@ -38,7 +38,7 @@ ADMIN_SEED_NAME=Administrator
 
 For local Docker Compose, `.env.example` documents the local test configuration; use `docker compose up --build` to start PostgreSQL, migrations, seeding, and Swagger together. Swagger is available at `http://127.0.0.1:5004/docs`.
 
-For production, configure protected and masked GitLab CI/CD variables for `DATABASE_URL`, `JWT_SECRET_KEY`, `JWT_ALGORITHM`, `ADMIN_SEED_EMAIL`, and `ADMIN_SEED_PASSWORD`. Set `CORS_ORIGINS` to the production frontend origin(s) as a comma-separated GitLab CI/CD variable. Deployment preflight rejects a missing value before replacing the running container. Do not set `admin123` or any production credential as a fallback. `ADMIN_SEED_NAME` is optional and defaults to `Administrator`.
+For production, configure protected and masked GitLab CI/CD variables for `DATABASE_URL`, `JWT_SECRET_KEY`, `JWT_ALGORITHM`, `ADMIN_SEED_EMAIL`, `ADMIN_SEED_PASSWORD`, `ADMIN_SEED_NAME`, and `CORS_ORIGINS`. Deployment validates all required variables, checks PostgreSQL connectivity, and runs a one-shot preflight via `scripts/entrypoint.sh` (`alembic upgrade head` + `python -m scripts.seed_admin` without starting Uvicorn) before stopping/renaming the existing container. Do not set `admin123` or any production credential as a fallback. If the new container fails `/docs` health verification, the deployment job automatically restores the previous container.
 
 The seeder:
 

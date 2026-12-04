@@ -17,12 +17,14 @@ jugnu-arts-backend-build-and-deploy:
   image: docker:29.3.1
 
   before_script:
-    - 'test -n "${DATABASE_URL:-}" || { echo "FATAL: DATABASE_URL missing"; exit 1; }'
-    - 'test -n "${JWT_SECRET_KEY:-}" || { echo "FATAL: JWT_SECRET_KEY missing"; exit 1; }'
-    - 'test -n "${JWT_ALGORITHM:-}" || { echo "FATAL: JWT_ALGORITHM missing"; exit 1; }'
-    - 'test -n "${ADMIN_SEED_EMAIL:-}" || { echo "FATAL: ADMIN_SEED_EMAIL missing"; exit 1; }'
-    - 'test -n "${ADMIN_SEED_PASSWORD:-}" || { echo "FATAL: ADMIN_SEED_PASSWORD missing"; exit 1; }'
-    - 'test -n "${CORS_ORIGINS:-}" || { echo "FATAL: CORS_ORIGINS missing"; exit 1; }'
+    - '[ -n "$(printf "%s" "${DATABASE_URL:-}" | tr -d "[:space:]")" ] || { echo "FATAL: DATABASE_URL missing"; exit 1; }'
+    - '[ -n "$(printf "%s" "${JWT_SECRET_KEY:-}" | tr -d "[:space:]")" ] || { echo "FATAL: JWT_SECRET_KEY missing"; exit 1; }'
+    - '[ -n "$(printf "%s" "${JWT_ALGORITHM:-}" | tr -d "[:space:]")" ] || { echo "FATAL: JWT_ALGORITHM missing"; exit 1; }'
+    - '[ -n "$(printf "%s" "${ADMIN_SEED_EMAIL:-}" | tr -d "[:space:]")" ] || { echo "FATAL: ADMIN_SEED_EMAIL missing"; exit 1; }'
+    - '[ -n "$(printf "%s" "${ADMIN_SEED_PASSWORD:-}" | tr -d "[:space:]")" ] || { echo "FATAL: ADMIN_SEED_PASSWORD missing"; exit 1; }'
+    - '[ -n "$(printf "%s" "${ADMIN_SEED_NAME:-}" | tr -d "[:space:]")" ] || { echo "FATAL: ADMIN_SEED_NAME missing"; exit 1; }'
+    - '[ -n "$(printf "%s" "${CORS_ORIGINS:-}" | tr -d "[:space:]")" ] || { echo "FATAL: CORS_ORIGINS missing"; exit 1; }'
+    - '[ "${ADMIN_SEED_PASSWORD}" != "admin123" ] || { echo "FATAL: ADMIN_SEED_PASSWORD must not use the local test default"; exit 1; }'
 
   script:
     - docker network inspect "${NETWORK_NAME}" >/dev/null 2>&1 || docker network create "${NETWORK_NAME}"
@@ -47,35 +49,132 @@ jugnu-arts-backend-build-and-deploy:
       asyncio.run(check_database())
       print("Database connectivity check passed.")
       PY
-    - 'docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true'
-    - >
-      docker run -d
-      --name "${CONTAINER_NAME}"
-      --restart unless-stopped
-      --network "${NETWORK_NAME}"
-      --network-alias "${NETWORK_ALIAS}"
-      -p "${HOST_PORT}:${CONTAINER_PORT}"
-      -e DATABASE_URL
-      -e JWT_SECRET_KEY
-      -e JWT_ALGORITHM
-      -e "ACCESS_TOKEN_EXPIRE_MINUTES=${ACCESS_TOKEN_EXPIRE_MINUTES:-14400}"
-      -e "ADMIN_SEED_EMAIL=${ADMIN_SEED_EMAIL:-admin@example.com}"
-      -e "ADMIN_SEED_PASSWORD=${ADMIN_SEED_PASSWORD}"
-      -e "ADMIN_SEED_NAME=${ADMIN_SEED_NAME:-Administrator}"
-      -e CORS_ORIGINS
-      "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}"
     - |
+      PREFLIGHT_CONTAINER="${CONTAINER_NAME}-preflight-${CI_COMMIT_SHORT_SHA}"
+      docker rm -f "${PREFLIGHT_CONTAINER}" >/dev/null 2>&1 || true
+      docker run --rm \
+        --name "${PREFLIGHT_CONTAINER}" \
+        --network "${NETWORK_NAME}" \
+        -e DATABASE_URL \
+        -e JWT_SECRET_KEY \
+        -e JWT_ALGORITHM \
+        -e "ACCESS_TOKEN_EXPIRE_MINUTES=${ACCESS_TOKEN_EXPIRE_MINUTES:-14400}" \
+        -e ADMIN_SEED_EMAIL \
+        -e ADMIN_SEED_PASSWORD \
+        -e ADMIN_SEED_NAME \
+        -e CORS_ORIGINS \
+        "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" \
+        python -c '
+      import asyncio
+      import os
+      from sqlalchemy import text
+      from sqlalchemy.ext.asyncio import create_async_engine
+
+      async def report_index_status():
+          engine = create_async_engine(os.environ["DATABASE_URL"])
+          try:
+              async with engine.connect() as connection:
+                  exists = (
+                      await connection.execute(
+                          text(
+                              "SELECT 1 FROM pg_indexes "
+                              "WHERE schemaname = current_schema() "
+                              "AND tablename = :tbl "
+                              "AND indexname = :idx"
+                          ),
+                          {"tbl": "users", "idx": "uq_users_email_lower"},
+                      )
+                  ).scalar()
+              if exists:
+                  print("Unique index status: uq_users_email_lower EXISTS on users(lower(email)).")
+              else:
+                  print(
+                      "WARNING: Unique index status: uq_users_email_lower DOES NOT EXIST on users(lower(email)); "
+                      "check migration duplicate-email warnings above."
+                  )
+          finally:
+              await engine.dispose()
+
+      asyncio.run(report_index_status())
+      print("Preflight initialization succeeded.")
+      '
+    - |
+      BACKUP_CONTAINER="${CONTAINER_NAME}-previous"
+      BACKUP_IMAGE="${IMAGE_NAME}:previous"
+      PREV_EXISTS=0
+      PREV_RUNNING="false"
+
+      if [ -n "$(docker ps -aq -f "name=^/${CONTAINER_NAME}$")" ]; then
+        PREV_EXISTS=1
+        PREV_RUNNING="$(docker inspect --format '{{.State.Running}}' "${CONTAINER_NAME}")"
+        PREV_IMAGE_ID="$(docker inspect --format '{{.Image}}' "${CONTAINER_NAME}")"
+        docker tag "${PREV_IMAGE_ID}" "${BACKUP_IMAGE}" >/dev/null 2>&1 || true
+        docker rm -f "${BACKUP_CONTAINER}" >/dev/null 2>&1 || true
+        echo "Preserving existing container ${CONTAINER_NAME} as ${BACKUP_CONTAINER} (image ${BACKUP_IMAGE})..."
+        docker stop "${CONTAINER_NAME}"
+        docker rename "${CONTAINER_NAME}" "${BACKUP_CONTAINER}"
+      fi
+
+      rollback() {
+        echo "FATAL: new container ${CONTAINER_NAME} failed readiness check; restoring previous container..."
+        docker logs --tail 100 "${CONTAINER_NAME}" || true
+        docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+        if [ "${PREV_EXISTS}" = "1" ] && [ -n "$(docker ps -aq -f "name=^/${BACKUP_CONTAINER}$")" ]; then
+          docker rename "${BACKUP_CONTAINER}" "${CONTAINER_NAME}"
+          if [ "${PREV_RUNNING}" = "true" ]; then
+            docker start "${CONTAINER_NAME}"
+            for j in $(seq 1 15); do
+              if docker exec "${CONTAINER_NAME}" python -c 'import urllib.request; r = urllib.request.urlopen("http://127.0.0.1:4001/docs", timeout=3); assert r.status == 200' >/dev/null 2>&1; then
+                echo "Rollback succeeded: previous container ${CONTAINER_NAME} restored and serving /docs."
+                break
+              fi
+              sleep 2
+            done
+          fi
+        fi
+        exit 1
+      }
+
+      if ! docker run -d \
+        --name "${CONTAINER_NAME}" \
+        --restart unless-stopped \
+        --network "${NETWORK_NAME}" \
+        --network-alias "${NETWORK_ALIAS}" \
+        -p "${HOST_PORT}:${CONTAINER_PORT}" \
+        -e DATABASE_URL \
+        -e JWT_SECRET_KEY \
+        -e JWT_ALGORITHM \
+        -e "ACCESS_TOKEN_EXPIRE_MINUTES=${ACCESS_TOKEN_EXPIRE_MINUTES:-14400}" \
+        -e ADMIN_SEED_EMAIL \
+        -e ADMIN_SEED_PASSWORD \
+        -e ADMIN_SEED_NAME \
+        -e CORS_ORIGINS \
+        "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}"; then
+        rollback
+      fi
+
+      READY=0
       for i in $(seq 1 30); do
-        if docker exec "${CONTAINER_NAME}" python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:4001/docs", timeout=3).read()' >/dev/null 2>&1; then
+        STATUS="$(docker inspect --format '{{.State.Running}}' "${CONTAINER_NAME}" 2>/dev/null || echo false)"
+        if [ "${STATUS}" != "true" ]; then
+          echo "Container ${CONTAINER_NAME} is not running yet (attempt ${i}/30)."
+        elif docker exec "${CONTAINER_NAME}" python -c 'import urllib.request; r = urllib.request.urlopen("http://127.0.0.1:4001/docs", timeout=3); assert r.status == 200' >/dev/null 2>&1; then
           echo "Backend container is responding!"
-          exit 0
+          READY=1
+          break
         fi
         echo "Waiting for backend (attempt ${i}/30) ..."
         sleep 2
       done
-      echo "FATAL: backend container did not become ready"
-      docker logs --tail 100 "${CONTAINER_NAME}" || true
-      exit 1
+
+      if [ "${READY}" != "1" ]; then
+        rollback
+      fi
+
+      if [ "${PREV_EXISTS}" = "1" ]; then
+        docker rm -f "${BACKUP_CONTAINER}" >/dev/null 2>&1 || true
+      fi
+      echo "Deployment succeeded; previous container cleaned up and rollback image ${BACKUP_IMAGE} preserved."
 
   only:
     refs:

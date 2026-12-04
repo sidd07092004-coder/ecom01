@@ -37,5 +37,11 @@ alembic upgrade head
 echo "Running admin seed..."
 python -m scripts.seed_admin
 
-echo "Starting FastAPI..."
-exec "$@"
+if [ "$#" -gt 0 ]; then
+  case "$1" in
+    uvicorn)
+      echo "Starting FastAPI..."
+      ;;
+  esac
+  exec "$@"
+fi
