@@ -1,5 +1,11 @@
 # src/main.py
 
+import os
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
 from fastapi import FastAPI, Depends
 from .database import check_database_connection, get_db
 from .routers import auth, items, cart, orders, admin
@@ -13,19 +19,13 @@ app = FastAPI(
     version="1.0.0",
 )
 
-origins = [
-    "http://192.168.1.122:7020",
-    "http://localhost:3000",
-    "http://memory.netbird.cloud:3000",
-    "https://memory.netbird.cloud:3000",
-    "http://memory.netbird.cloud:4001",
-    "https://memory.netbird.cloud:4001",
-    "http://jugnuarts.aumbl.com",
-    "https://jugnuarts.aumbl.com",
-    "http://api-jugnu.aumbl.com",
-    "https://api-jugnu.aumbl.com"
+def parse_cors_origins(value: str | None) -> list[str]:
+    """Parse comma-separated CORS origins from the environment."""
+    origins = [origin.strip() for origin in (value or "").split(",") if origin.strip()]
+    return origins or ["http://localhost:3000"]
 
-]
+
+origins = parse_cors_origins(os.getenv("CORS_ORIGINS"))
 
 app.add_middleware(
     CORSMiddleware,

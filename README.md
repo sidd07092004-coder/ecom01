@@ -16,13 +16,46 @@ docker compose up --build
 
 Swagger UI is available locally at `http://127.0.0.1:5004/docs`. For direct production access, use `http://<SERVER_IP>:5004/docs`. The container listens on port `4001`.
 
+Set `CORS_ORIGINS` in `.env` as a comma-separated list of allowed browser origins. The checked-in `.env.example` preserves the current origin list. Docker Compose passes `.env` values into the backend container.
+
 ## PostgreSQL provisioning
 
 An authorized PostgreSQL administrator must provision the dedicated `jugnuarts` database and `jugnuartsadmin` role before deploying the backend. Connect to the `postgres` maintenance database as the DBA and execute [`scripts/provision_postgres.sql`](./scripts/provision_postgres.sql) only after confirming neither resource already exists. The script creates a non-superuser role without `CREATEDB` and creates the database owned by that role. Then set the role password interactively in psql with `\password jugnuartsadmin`; the password is not stored in this repository. The application never creates roles or databases. If an administrator temporarily grants `CREATEDB`, revoke it after provisioning with `ALTER ROLE jugnuartsadmin NOCREATEDB`.
 
 Set `DATABASE_URL` in the untracked local `.env` for development or in GitLab project **Settings > CI/CD > Variables** for deployment. In GitLab, mark it **Protected** and **Masked**. The URL must use the `postgresql+asyncpg` driver and the dedicated `jugnuarts` database. Never commit a real `.env` or put credentials in `alembic.ini`.
 
-The image applies Alembic migrations before starting Uvicorn. The deployment job performs a `SELECT 1` connectivity check before migration or container replacement. Application startup does not create a default administrator account.
+The container startup sequence is: wait for PostgreSQL, apply Alembic migrations, seed the configured administrator, then start Uvicorn. The deployment job performs a `SELECT 1` connectivity check before container replacement. Seeding is idempotent and never resets or promotes existing accounts.
+
+### Automatic admin seeding
+
+Set these variables in the untracked local `.env`:
+
+```text
+ADMIN_SEED_EMAIL=admin@example.com
+ADMIN_SEED_PASSWORD=<local-test-password>
+ADMIN_SEED_NAME=Administrator
+```
+
+For local Docker Compose, `.env.example` documents the local test configuration; use `docker compose up --build` to start PostgreSQL, migrations, seeding, and Swagger together. Swagger is available at `http://127.0.0.1:5004/docs`.
+
+For production, configure protected and masked GitLab CI/CD variables for `DATABASE_URL`, `JWT_SECRET_KEY`, `JWT_ALGORITHM`, `ADMIN_SEED_EMAIL`, and `ADMIN_SEED_PASSWORD`. Set `CORS_ORIGINS` to the production frontend origin(s) as a comma-separated GitLab CI/CD variable. Deployment preflight rejects a missing value before replacing the running container. Do not set `admin123` or any production credential as a fallback. `ADMIN_SEED_NAME` is optional and defaults to `Administrator`.
+
+The seeder:
+
+- creates the configured admin only when no admin exists;
+- preserves an existing admin and existing password;
+- reports a conflict without promoting a non-admin whose email matches;
+- verifies the stored password hash;
+- safely serializes concurrent PostgreSQL seed runs.
+
+To verify the local database directly:
+
+```sh
+docker exec jugnu-arts-postgres-local psql -U jugnuartsadmin -d jugnuarts \
+  -c 'SELECT id, email, "is_admin", "Phone_Number" FROM users WHERE lower(email) = lower('\''admin@example.com'\'');'
+```
+
+Do not place plaintext passwords in SQL or logs. The login endpoint remains `POST /auth/login`; invalid credentials continue to return `400 Incorrect email or password`.
 
 ## Push to GitLab
 

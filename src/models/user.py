@@ -16,7 +16,7 @@ class User(Base):
     hashed_password = Column(String)
     is_admin = Column(Boolean, default=False)
     created_at = Column(DateTime, server_default=func.now())
-    Phone_Number = Column(String, nullable=False, unique = True)
+    Phone_Number = Column(String, nullable=True, unique=True)
     Address = Column(String, nullable=True)
     City = Column(String, nullable=True)
     State = Column(String, nullable=True)
@@ -26,4 +26,3 @@ class User(Base):
     # Relationships
     orders = relationship("Order", back_populates="user")
     cart_items = relationship("CartItem", back_populates="user")
-

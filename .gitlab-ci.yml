@@ -1,31 +1,36 @@
 stages:
   - build-and-deploy
 
+variables:
+  CONTAINER_NAME: "jugnu-arts-backend"
+  IMAGE_NAME: "jugnu-arts-backend"
+  HOST_PORT: "5004"
+  CONTAINER_PORT: "4001"
+  NETWORK_NAME: "jugnu-arts-backend-net"
+  NETWORK_ALIAS: "jugnu-arts-backend"
+  BACKEND_CONTEXT: "."
+  BACKEND_DOCKERFILE: "Dockerfile"
+  DOCKER_HOST: "unix:///var/run/docker.sock"
+
 jugnu-arts-backend-build-and-deploy:
   stage: build-and-deploy
   image: docker:29.3.1
-  variables:
-    CONTAINER_NAME: "jugnu-arts-backend"
-    IMAGE_NAME: "jugnu-arts-backend"
-    HOST_PORT: "5004"
-    CONTAINER_PORT: "4001"
-    NETWORK_NAME: "jugnu-arts-backend-net"
-    NETWORK_ALIAS: "jugnu-arts-backend"
-    BACKEND_CONTEXT: "."
-    BACKEND_DOCKERFILE: "Dockerfile"
-    DOCKER_HOST: "unix:///var/run/docker.sock"
 
   before_script:
-    # Configure DATABASE_URL as a protected and masked GitLab CI/CD variable.
     - 'test -n "${DATABASE_URL:-}" || { echo "FATAL: DATABASE_URL missing"; exit 1; }'
     - 'test -n "${JWT_SECRET_KEY:-}" || { echo "FATAL: JWT_SECRET_KEY missing"; exit 1; }'
     - 'test -n "${JWT_ALGORITHM:-}" || { echo "FATAL: JWT_ALGORITHM missing"; exit 1; }'
+    - 'test -n "${ADMIN_SEED_EMAIL:-}" || { echo "FATAL: ADMIN_SEED_EMAIL missing"; exit 1; }'
+    - 'test -n "${ADMIN_SEED_PASSWORD:-}" || { echo "FATAL: ADMIN_SEED_PASSWORD missing"; exit 1; }'
+    - 'test -n "${CORS_ORIGINS:-}" || { echo "FATAL: CORS_ORIGINS missing"; exit 1; }'
 
   script:
     - docker network inspect "${NETWORK_NAME}" >/dev/null 2>&1 || docker network create "${NETWORK_NAME}"
     - docker build -t "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" -f "${BACKEND_DOCKERFILE}" "${BACKEND_CONTEXT}"
     - |
-      docker run --rm -i --network "${NETWORK_NAME}" -e DATABASE_URL "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" python - <<'PY'
+      docker run --rm -i --network "${NETWORK_NAME}" \
+        -e DATABASE_URL \
+        "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" python - <<'PY'
       import asyncio
       import os
       from sqlalchemy import text
@@ -42,8 +47,7 @@ jugnu-arts-backend-build-and-deploy:
       asyncio.run(check_database())
       print("Database connectivity check passed.")
       PY
-    - docker run --rm --network "${NETWORK_NAME}" -e DATABASE_URL "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" alembic upgrade head
-    - docker rm -f "${CONTAINER_NAME}" || true
+    - 'docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true'
     - >
       docker run -d
       --name "${CONTAINER_NAME}"
@@ -55,11 +59,14 @@ jugnu-arts-backend-build-and-deploy:
       -e JWT_SECRET_KEY
       -e JWT_ALGORITHM
       -e "ACCESS_TOKEN_EXPIRE_MINUTES=${ACCESS_TOKEN_EXPIRE_MINUTES:-14400}"
+      -e "ADMIN_SEED_EMAIL=${ADMIN_SEED_EMAIL:-admin@example.com}"
+      -e "ADMIN_SEED_PASSWORD=${ADMIN_SEED_PASSWORD}"
+      -e "ADMIN_SEED_NAME=${ADMIN_SEED_NAME:-Administrator}"
+      -e CORS_ORIGINS
       "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}"
-      uvicorn src.main:app --host 0.0.0.0 --port 4001
     - |
       for i in $(seq 1 30); do
-        if docker exec "${CONTAINER_NAME}" python -c 'from urllib.request import urlopen; urlopen("http://127.0.0.1:4001/docs", timeout=3).read()'; then
+        if docker exec "${CONTAINER_NAME}" python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:4001/docs", timeout=3).read()' >/dev/null 2>&1; then
           echo "Backend container is responding!"
           exit 0
         fi

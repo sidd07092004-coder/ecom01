@@ -1,22 +1,56 @@
-name: jugnu-arts-backend
 
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: jugnu-arts-postgres-local
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-jugnuarts}
+      POSTGRES_USER: ${POSTGRES_USER:-jugnuartsadmin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+
+    volumes:
+      - jugnuarts_local_pgdata:/var/lib/postgresql/data
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+    networks:
+      - jugnu-arts-backend-net
+
   jugnu-arts-backend:
     image: jugnu-arts-backend:prod
     container_name: jugnu-arts-backend
+
     build:
       context: .
       dockerfile: Dockerfile
+
     ports:
       - "5004:4001"
+
     env_file:
       - .env
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
     restart: unless-stopped
+
     networks:
-      jugnu-arts-backend-net:
-        aliases:
-          - jugnu-arts-backend
+      - jugnu-arts-backend-net
+
+volumes:
+  jugnuarts_local_pgdata:
 
 networks:
   jugnu-arts-backend-net:
     name: jugnu-arts-backend-net
+    driver: bridge
