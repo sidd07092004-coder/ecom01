@@ -30,7 +30,7 @@ jugnu-arts-backend-build-and-deploy:
     - |
       docker run --rm -i --entrypoint python --network "${NETWORK_NAME}" \
         -e DATABASE_URL \
-        "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" python - <<'PY'
+        "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" - <<'PY'
       import asyncio
       import os
       from sqlalchemy import text
