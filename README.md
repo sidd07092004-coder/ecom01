@@ -57,6 +57,10 @@ docker exec jugnu-arts-postgres-local psql -U jugnuartsadmin -d jugnuarts \
 
 Do not place plaintext passwords in SQL or logs. The login endpoint remains `POST /auth/login`; invalid credentials continue to return `400 Incorrect email or password`.
 
+### Authentication Profile, Logout Revocation, and Cart Updates
+
+- **`GET /auth/profile/me`**: Returns the authenticated user's safe profile (`id`, `email`, `Name`, `Phone_Number`, `is_admin`, `created_at`, `Address`, `City`, `State`, `Zip`) from the database via `get_current_user` (`UserProfileMeResponse`), excluding `hashed_password` and tokens.
+
 ## Push to GitLab
 
 ```

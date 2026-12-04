@@ -4,7 +4,7 @@ from sqlalchemy import select
 from ..database import get_db
 from ..dependencies import get_current_user
 from ..models.user import User
-from ..schemas.user import UserCreate, UserInDB, Token, UserLogin, UserUpdate, UserUpdateAddress
+from ..schemas.user import UserCreate, UserInDB, Token, UserLogin, UserProfileMeResponse, UserUpdate, UserUpdateAddress
 from ..auth.hashing import hash_password, verify_password
 from ..auth.jwt_handler import create_access_token
 
@@ -94,6 +94,19 @@ async def login(user_credentials: UserLogin, db: AsyncSession = Depends(get_db))
 async def logout(current_user: User = Depends(get_current_user)):
     print(f"User '{current_user.email}' logged out (client-side token discard).")
     return {"message": "Logged out successfully. Please discard your token."}
+
+
+@router.get(
+    "/profile/me",
+    response_model=UserProfileMeResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get authenticated user profile",
+)
+async def get_my_profile(current_user: User = Depends(get_current_user)):
+    """
+    Retrieves the complete safe profile for the currently authenticated user.
+    """
+    return UserProfileMeResponse.model_validate(current_user)
 
 
 @router.get("/address")

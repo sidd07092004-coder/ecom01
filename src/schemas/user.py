@@ -1,6 +1,6 @@
 # src/schemas/user.py
 
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, ConfigDict, EmailStr
 from datetime import datetime
 from typing import Optional
 
@@ -86,3 +86,21 @@ class UserUpdate(BaseModel):
 class UserUpdatePassword(BaseModel):
     old_password: str
     new_password: str
+
+
+class UserProfileMeResponse(BaseModel):
+    """
+    Pydantic schema for returning the authenticated user's safe profile.
+    """
+    id: int
+    email: EmailStr
+    Name: str
+    Phone_Number: Optional[str] = None
+    is_admin: bool = False
+    created_at: Optional[datetime] = None
+    Address: Optional[str] = None
+    City: Optional[str] = None
+    State: Optional[str] = None
+    Zip: Optional[str] = None
+
+    model_config = ConfigDict(from_attributes=True)
