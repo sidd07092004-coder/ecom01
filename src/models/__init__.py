@@ -3,5 +3,18 @@ from .item import Item
 from .cart import CartItem
 from .order import Order, OrderItem
 from .revoked_token import RevokedToken
+from .category import Category
+from .product_image import ProductImage
+from .category_image import CategoryImage
 
-__all__ = ["User", "Item", "CartItem", "Order", "OrderItem", "RevokedToken"]
+__all__ = [
+    "User",
+    "Item",
+    "CartItem",
+    "Order",
+    "OrderItem",
+    "RevokedToken",
+    "Category",
+    "ProductImage",
+    "CategoryImage",
+]

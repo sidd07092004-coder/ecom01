@@ -64,6 +64,71 @@ Do not place plaintext passwords in SQL or logs. The login endpoint remains `POS
   - **One-time deployment note**: Legacy JWTs issued before `jti` tracking do not contain a `jti` claim and are rejected with `401` once deployed; existing users must log in again once.
 - **`PUT /cart/{item_id}`**: Validates stock and quantity (`> 0`), updates the user's cart item, and returns `CartItemInDB` with flattened product metadata (`id`, `item_id`, `quantity`, `name`, `category`, `price`, `image`).
 
+### Categories, Persistent Image Storage, and Public Media APIs
+
+#### Database Tables & Relationships
+
+- **`categories`**: Stores normalized categories (`id`, `name`, `slug`, `created_at`, `updated_at`) with case-insensitive uniqueness on `lower(name)` and unique `slug`.
+- **`items.category_id`**: Nullable foreign key (`ON DELETE SET NULL`) referencing `categories.id` (one Category -> many Products). Migration `h6c7d8e9f0a1` backfills categories using trimmed, case-insensitive matching while preserving every product's legacy `items.category` string. Creating or updating items via `/items/` synchronizes both `category` and `category_id`.
+- **`product_images`** (`items.id` FK, `ON DELETE CASCADE`) and **`category_images`** (`categories.id` FK, `ON DELETE CASCADE`): Store metadata (`storage_key`, `original_filename`, `content_type`, `size_bytes`, `is_primary`, `sort_order`, `created_at`, `updated_at`) with partial unique indexes ensuring at most one primary image per product or category.
+
+#### Persistent Storage & Environment Variables
+
+- `MEDIA_ROOT=/app/media`: Filesystem directory storing binary image files under `/app/media/products/` and `/app/media/categories/` using UUID filenames and atomic writes (raw image bytes are never stored in PostgreSQL).
+- `MEDIA_BASE_URL`: Public origin used to build `image_url` (for example `http://127.0.0.1:5004` locally and `https://api-jugnu.creatingdecore.com` in production; falls back to relative `/media/...` URLs when unset).
+- `MAX_IMAGE_UPLOAD_BYTES=5242880`: Maximum upload size in bytes (5 MB default).
+- **Allowed formats**: `JPEG`, `PNG`, and `WEBP` verified by actual Pillow decoding (SVG, HTML, executables, and corrupted files are rejected).
+- **Docker persistence**: Both `docker-compose.yml` and `.gitlab-ci.yml` mount named volume `jugnuarts_media:/app/media` so uploaded images survive container rebuilds, restarts, and rollbacks. Never run `docker volume rm` on `jugnuarts_media`.
+
+#### Admin Image Endpoints (`Authorization: Bearer <admin-token>`)
+
+- `GET /admin/categories`: Lists category `id`, `name`, and `slug` so admins can look up category IDs before uploading category images.
+- `POST /admin/products/{product_id}/images` | `GET` | `PUT /{image_id}` | `DELETE /{image_id}`
+- `POST /admin/categories/{category_id}/images` | `GET` | `PUT /{image_id}` | `DELETE /{image_id}`
+
+Example `multipart/form-data` upload:
+
+```sh
+curl -X POST "http://127.0.0.1:5004/admin/products/1/images" \
+  -H "Authorization: Bearer <ADMIN_JWT>" \
+  -F "file=@vase.webp" \
+  -F "is_primary=true" \
+  -F "sort_order=0"
+```
+
+Example response (`201 Created`):
+
+```json
+{
+  "id": 1,
+  "product_id": 1,
+  "image_url": "http://127.0.0.1:5004/media/products/<uuid>.webp",
+  "original_filename": "vase.webp",
+  "content_type": "image/webp",
+  "size_bytes": 48210,
+  "is_primary": true,
+  "sort_order": 0,
+  "created_at": "2026-12-04T11:30:00Z",
+  "updated_at": "2026-12-04T11:30:00Z"
+}
+```
+
+#### Public Read-Only APIs (No Authentication)
+
+- `GET /public/products` and `GET /public/products/{product_id}` (returns category details, `images`, `primary_image_url` falling back to legacy `Item.image`, and never exposes `stock`).
+- `GET /public/products/{product_id}/images`
+- `GET /public/categories` and `GET /public/categories/{category_id}` (returns `primary_image_url`, `images`, and associated `products`).
+- `GET /public/categories/{category_id}/images`
+- `GET /media/products/<filename>` and `GET /media/categories/<filename>` (FastAPI static mount).
+
+#### Troubleshooting Uploads & Storage
+
+- `400`: Empty file, negative `sort_order`, or corrupted/unreadable image data.
+- `401`/`403`: Missing, expired, revoked, or non-admin JWT token.
+- `404`: Missing product, category, or mismatched parent/image ID.
+- `413`: Upload exceeds `MAX_IMAGE_UPLOAD_BYTES` (5 MB default).
+- `415`: Unsupported format (only JPEG, PNG, WEBP raster images are accepted).
+
 ## Push to GitLab
 
 ```

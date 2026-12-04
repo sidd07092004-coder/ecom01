@@ -9,6 +9,8 @@ passlib[bcrypt]==1.7.4
 python-dotenv==1.0.1
 psycopg2-binary==2.9.9
 pydantic[email]
+python-multipart>=0.0.9
+Pillow>=10.2.0
 
 # Testing dependencies
 pytest>=7.0.0,<8.0.0

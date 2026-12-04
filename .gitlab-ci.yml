@@ -10,6 +10,7 @@ variables:
   NETWORK_ALIAS: "jugnu-arts-backend"
   BACKEND_CONTEXT: "."
   BACKEND_DOCKERFILE: "Dockerfile"
+  MEDIA_VOLUME_NAME: "jugnuarts_media"
   DOCKER_HOST: "unix:///var/run/docker.sock"
 
 jugnu-arts-backend-build-and-deploy:
@@ -28,6 +29,7 @@ jugnu-arts-backend-build-and-deploy:
 
   script:
     - docker network inspect "${NETWORK_NAME}" >/dev/null 2>&1 || docker network create "${NETWORK_NAME}"
+    - docker volume inspect "${MEDIA_VOLUME_NAME}" >/dev/null 2>&1 || docker volume create "${MEDIA_VOLUME_NAME}"
     - docker build -t "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" -f "${BACKEND_DOCKERFILE}" "${BACKEND_CONTEXT}"
     - |
       docker run --rm -i --entrypoint python --network "${NETWORK_NAME}" \
@@ -55,6 +57,7 @@ jugnu-arts-backend-build-and-deploy:
       docker run --rm \
         --name "${PREFLIGHT_CONTAINER}" \
         --network "${NETWORK_NAME}" \
+        -v "${MEDIA_VOLUME_NAME}:/app/media" \
         -e DATABASE_URL \
         -e JWT_SECRET_KEY \
         -e JWT_ALGORITHM \
@@ -63,6 +66,9 @@ jugnu-arts-backend-build-and-deploy:
         -e ADMIN_SEED_PASSWORD \
         -e ADMIN_SEED_NAME \
         -e CORS_ORIGINS \
+        -e "MEDIA_ROOT=${MEDIA_ROOT:-/app/media}" \
+        -e "MEDIA_BASE_URL=${MEDIA_BASE_URL:-https://api-jugnu.creatingdecore.com}" \
+        -e "MAX_IMAGE_UPLOAD_BYTES=${MAX_IMAGE_UPLOAD_BYTES:-5242880}" \
         "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" \
         python -c '
       import asyncio
@@ -141,6 +147,7 @@ jugnu-arts-backend-build-and-deploy:
         --network "${NETWORK_NAME}" \
         --network-alias "${NETWORK_ALIAS}" \
         -p "${HOST_PORT}:${CONTAINER_PORT}" \
+        -v "${MEDIA_VOLUME_NAME}:/app/media" \
         -e DATABASE_URL \
         -e JWT_SECRET_KEY \
         -e JWT_ALGORITHM \
@@ -149,6 +156,9 @@ jugnu-arts-backend-build-and-deploy:
         -e ADMIN_SEED_PASSWORD \
         -e ADMIN_SEED_NAME \
         -e CORS_ORIGINS \
+        -e "MEDIA_ROOT=${MEDIA_ROOT:-/app/media}" \
+        -e "MEDIA_BASE_URL=${MEDIA_BASE_URL:-https://api-jugnu.creatingdecore.com}" \
+        -e "MAX_IMAGE_UPLOAD_BYTES=${MAX_IMAGE_UPLOAD_BYTES:-5242880}" \
         "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}"; then
         rollback
       fi

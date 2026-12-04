@@ -110,9 +110,9 @@ def test_alembic_single_head_includes_latest_migrations():
     config = Config(str(REPO_ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(REPO_ROOT / "alembic"))
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["g5b6c7d8e9f0"]
+    assert script.get_heads() == ["h6c7d8e9f0a1"]
     revisions = {rev.revision for rev in script.walk_revisions()}
-    assert {"f4a5b6c7d8e9", "g5b6c7d8e9f0"}.issubset(revisions)
+    assert {"f4a5b6c7d8e9", "g5b6c7d8e9f0", "h6c7d8e9f0a1"}.issubset(revisions)
 
 
 def test_gitlab_ci_validates_vars_and_runs_preflight_before_replacement():
@@ -126,6 +126,10 @@ def test_gitlab_ci_validates_vars_and_runs_preflight_before_replacement():
         "JWT_SECRET_KEY",
         "JWT_ALGORITHM",
         "CORS_ORIGINS",
+        "MEDIA_VOLUME_NAME",
+        "MEDIA_ROOT",
+        "MEDIA_BASE_URL",
+        "MAX_IMAGE_UPLOAD_BYTES",
     ):
         assert required_var in ci_text
 
@@ -133,12 +137,20 @@ def test_gitlab_ci_validates_vars_and_runs_preflight_before_replacement():
     assert "- main" in ci_text
     assert "admin123" in ci_text  # Explicitly rejected in before_script guard
     assert "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" in ci_text
+    assert "${MEDIA_VOLUME_NAME}:/app/media" in ci_text
+    assert "docker volume rm" not in ci_text
 
     preflight_pos = ci_text.index("Preflight initialization succeeded.")
     stop_pos = ci_text.index('docker stop "${CONTAINER_NAME}"')
     rollback_pos = ci_text.index("rollback()")
     assert preflight_pos < stop_pos < rollback_pos
 
+
+def test_docker_compose_mounts_persistent_media_volume():
+    compose_text = (REPO_ROOT / "docker-compose.yml").read_text()
+    assert "jugnuarts_media:/app/media" in compose_text
+    assert "jugnuarts_media:" in compose_text
+    assert "MEDIA_ROOT" in compose_text
 
 
 def test_entrypoint_runs_migrations_and_seed_before_exec():

@@ -38,6 +38,14 @@ services:
     env_file:
       - .env
 
+    environment:
+      MEDIA_ROOT: ${MEDIA_ROOT:-/app/media}
+      MEDIA_BASE_URL: ${MEDIA_BASE_URL:-http://127.0.0.1:5004}
+      MAX_IMAGE_UPLOAD_BYTES: ${MAX_IMAGE_UPLOAD_BYTES:-5242880}
+
+    volumes:
+      - jugnuarts_media:/app/media
+
     depends_on:
       postgres:
         condition: service_healthy
@@ -49,6 +57,7 @@ services:
 
 volumes:
   jugnuarts_local_pgdata:
+  jugnuarts_media:
 
 networks:
   jugnu-arts-backend-net:

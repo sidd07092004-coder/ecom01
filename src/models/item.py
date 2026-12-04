@@ -1,8 +1,9 @@
 # src/models/item.py
 from sqlalchemy.orm import relationship
-from sqlalchemy import Column, Integer, String, Float, Boolean, DateTime
+from sqlalchemy import Column, Integer, String, Float, Boolean, DateTime, ForeignKey
 from sqlalchemy.sql import func
 from ..database import Base
+
 
 class Item(Base):
     """
@@ -16,8 +17,22 @@ class Item(Base):
     price = Column(Float)
     stock = Column(Integer, default=0)
     category = Column(String)
+    category_id = Column(
+        Integer,
+        ForeignKey("categories.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     image = Column(String, nullable=True)
     is_featured = Column(Boolean, default=False)
     created_at = Column(DateTime, server_default=func.now())
 
     cart_items = relationship("CartItem", back_populates="item")
+    category_rel = relationship("Category", back_populates="products")
+    images = relationship(
+        "ProductImage",
+        back_populates="product",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="desc(ProductImage.is_primary), asc(ProductImage.sort_order), asc(ProductImage.id)",
+    )

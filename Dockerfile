@@ -12,7 +12,7 @@ COPY . .
 
 EXPOSE 4001
 
-RUN chmod +x scripts/entrypoint.sh
+RUN mkdir -p /app/media/products /app/media/categories && chmod +x scripts/entrypoint.sh
 
 ENTRYPOINT ["./scripts/entrypoint.sh"]
 CMD ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "4001"]

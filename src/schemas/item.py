@@ -1,8 +1,12 @@
 # src/schemas/item.py
 
-from pydantic import BaseModel
-from typing import Optional
 from datetime import datetime
+from typing import List, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .media import PublicImageResponse
+
 
 class ItemBase(BaseModel):
     """
@@ -12,14 +16,18 @@ class ItemBase(BaseModel):
     image: Optional[str] = None
     description: Optional[str] = None
     price: float
-    category: str
+    category: Optional[str] = None
     is_featured: bool = False
+
 
 class ItemCreate(ItemBase):
     """
     Pydantic schema for creating a new item.
     """
+    category: str
     stock: int
+    category_id: Optional[int] = None
+
 
 class ItemUpdate(ItemBase):
     """
@@ -30,8 +38,10 @@ class ItemUpdate(ItemBase):
     image: Optional[str] = None
     price: Optional[float] = None
     category: Optional[str] = None
+    category_id: Optional[int] = None
     is_featured: Optional[bool] = None
     stock: Optional[int] = None
+
 
 class ItemInDBPublic(ItemBase):
     """
@@ -39,9 +49,24 @@ class ItemInDBPublic(ItemBase):
     """
     id: int
     created_at: datetime
+    category_id: Optional[int] = None
+    primary_image_url: Optional[str] = None
+    images: List[PublicImageResponse] = Field(default_factory=list)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
+    @model_validator(mode="after")
+    def _populate_primary_image_url(self) -> "ItemInDBPublic":
+        if self.primary_image_url is None:
+            primary = next((img for img in self.images if img.is_primary), None)
+            if primary is not None:
+                self.primary_image_url = primary.image_url
+            elif self.images:
+                self.primary_image_url = self.images[0].image_url
+            else:
+                self.primary_image_url = self.image
+        return self
+
 
 class ItemInDBAdmin(ItemInDBPublic):
     """
@@ -49,15 +74,14 @@ class ItemInDBAdmin(ItemInDBPublic):
     Includes the stock field.
     """
     stock: int
-    
-    class Config:
-        from_attributes = True
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class ItemInCartResponse(BaseModel):
     name: str
     category: str
     price: float
     image: Optional[str] = None
-    
-    class Config:
-        from_attributes = True
 
+    model_config = ConfigDict(from_attributes=True)
