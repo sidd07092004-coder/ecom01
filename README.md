@@ -59,7 +59,8 @@ Do not place plaintext passwords in SQL or logs. The login endpoint remains `POS
 
 ### Authentication Profile, Logout Revocation, and Cart Updates
 
-- **`GET /auth/profile/me`**: Returns the authenticated user's safe profile (`id`, `email`, `Name`, `Phone_Number`, `is_admin`, `created_at`, `Address`, `City`, `State`, `Zip`) from the database via `get_current_user` (`UserProfileMeResponse`), excluding `hashed_password` and tokens.
+- **`GET /auth/profile/me`**: Returns the authenticated user's safe profile (`id`, `email`, `Name`, `Phone_Number`, `is_admin`, `created_at`, and nested `Address: {"line1", "city", "state", "zip"}`) mapped from existing `users` columns (`Address`, `City`, `State`, `Zip`) via `get_current_user`, excluding `hashed_password` and tokens.
+- **`GET /auth/address` & `PATCH /auth/address`**: `GET /auth/address` preserves the legacy flat shape (`Address`, `City`, `State`, `Zip`). `PATCH /auth/address` accepts both the nested format (`{"Address": {"line1", "city", "state", "zip"}}`) and the legacy flat format (`{"Address", "City", "State", "Zip"}`), rejecting mixed conflicting formats.
 - **`POST /auth/logout` (`jti` revocation)**: Access tokens include a unique `jti` claim. Calling `POST /auth/logout` revokes only the supplied token by storing its `jti`, `user_id`, and `expires_at` in `revoked_tokens` (and performs bounded cleanup of expired revocation records). Other active tokens for the same user remain valid.
   - **One-time deployment note**: Legacy JWTs issued before `jti` tracking do not contain a `jti` claim and are rejected with `401` once deployed; existing users must log in again once.
 - **`PUT /cart/{item_id}`**: Validates stock and quantity (`> 0`), updates the user's cart item, and returns `CartItemInDB` with flattened product metadata (`id`, `item_id`, `quantity`, `name`, `category`, `price`, `image`).

@@ -1,8 +1,8 @@
 # src/schemas/user.py
 
-from pydantic import BaseModel, ConfigDict, EmailStr
+from pydantic import BaseModel, ConfigDict, EmailStr, model_validator
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Union
 
 class UserCreate(BaseModel):
     """
@@ -66,14 +66,43 @@ class TokenData(BaseModel):
 
 
 
+class UserAddressInput(BaseModel):
+    """Nested address input payload for updating a user's address."""
+    line1: Optional[str] = None
+    city: Optional[str] = None
+    state: Optional[str] = None
+    zip: Optional[str] = None
+
+
+class UserAddressResponse(BaseModel):
+    """Pydantic schema representing a user's structured address object."""
+    line1: Optional[str] = None
+    city: Optional[str] = None
+    state: Optional[str] = None
+    zip: Optional[str] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class UserUpdateAddress(BaseModel):
-        """
-        Pydantic schema for updating a user's address.
-        """
-        Address: Optional[str] 
-        City: Optional[str]
-        State: Optional[str]
-        Zip: Optional[str]
+    """
+    Pydantic schema for updating a user's address.
+    Supports both the preferred nested Address object and legacy flat fields.
+    """
+    Address: Optional[Union[UserAddressInput, str]] = None
+    City: Optional[str] = None
+    State: Optional[str] = None
+    Zip: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _validate_no_mixed_address_formats(self) -> "UserUpdateAddress":
+        if isinstance(self.Address, UserAddressInput) and any(
+            field in self.model_fields_set for field in ("City", "State", "Zip")
+        ):
+            raise ValueError(
+                "Do not mix nested Address object with top-level City, State, or Zip fields."
+            )
+        return self
 
 class UserUpdate(BaseModel):
     """
@@ -90,7 +119,8 @@ class UserUpdatePassword(BaseModel):
 
 class UserProfileMeResponse(BaseModel):
     """
-    Pydantic schema for returning the authenticated user's safe profile.
+    Pydantic schema for returning the authenticated user's safe profile
+    with a nested Address object mapped from User database columns.
     """
     id: int
     email: EmailStr
@@ -98,9 +128,6 @@ class UserProfileMeResponse(BaseModel):
     Phone_Number: Optional[str] = None
     is_admin: bool = False
     created_at: Optional[datetime] = None
-    Address: Optional[str] = None
-    City: Optional[str] = None
-    State: Optional[str] = None
-    Zip: Optional[str] = None
+    Address: UserAddressResponse
 
     model_config = ConfigDict(from_attributes=True)

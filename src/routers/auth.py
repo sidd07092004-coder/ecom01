@@ -10,6 +10,8 @@ from ..models.revoked_token import RevokedToken
 from ..models.user import User
 from ..schemas.user import (
     Token,
+    UserAddressInput,
+    UserAddressResponse,
     UserCreate,
     UserInDB,
     UserLogin,
@@ -187,15 +189,29 @@ async def logout(
 )
 async def get_my_profile(current_user: User = Depends(get_current_user)):
     """
-    Retrieves the complete safe profile for the currently authenticated user.
+    Retrieves the complete safe profile for the currently authenticated user,
+    mapping existing User address columns into a nested Address object.
     """
-    return UserProfileMeResponse.model_validate(current_user)
+    return UserProfileMeResponse(
+        id=current_user.id,
+        email=current_user.email,
+        Name=current_user.Name,
+        Phone_Number=current_user.Phone_Number,
+        is_admin=bool(current_user.is_admin),
+        created_at=current_user.created_at,
+        Address=UserAddressResponse(
+            line1=current_user.Address,
+            city=current_user.City,
+            state=current_user.State,
+            zip=current_user.Zip,
+        ),
+    )
 
 
 @router.get("/address")
 async def get_address(current_user: User = Depends(get_current_user)):
     """
-    Retrieves the address details for the authenticated user.
+    Retrieves the flat address details for the authenticated user (legacy format).
     """
     return {
         "Address": current_user.Address,
@@ -213,11 +229,38 @@ async def update_address(
 ):
     """
     Updates the address details for the authenticated user.
+    Accepts either a nested Address object (`{"Address": {"line1", "city", "state", "zip"}}`)
+    or legacy flat fields (`{"Address", "City", "State", "Zip"}`).
     """
-    current_user.Address = user_update.Address
-    current_user.City = user_update.City
-    current_user.State = user_update.State
-    current_user.Zip = user_update.Zip
+    if isinstance(user_update.Address, UserAddressInput):
+        nested = user_update.Address
+        if not nested.model_fields_set:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No address fields provided to update.",
+            )
+        if "line1" in nested.model_fields_set:
+            current_user.Address = nested.line1
+        if "city" in nested.model_fields_set:
+            current_user.City = nested.city
+        if "state" in nested.model_fields_set:
+            current_user.State = nested.state
+        if "zip" in nested.model_fields_set:
+            current_user.Zip = nested.zip
+    else:
+        if not user_update.model_fields_set:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No address fields provided to update.",
+            )
+        if "Address" in user_update.model_fields_set:
+            current_user.Address = user_update.Address
+        if "City" in user_update.model_fields_set:
+            current_user.City = user_update.City
+        if "State" in user_update.model_fields_set:
+            current_user.State = user_update.State
+        if "Zip" in user_update.model_fields_set:
+            current_user.Zip = user_update.Zip
 
     await db.commit()
     await db.refresh(current_user)
