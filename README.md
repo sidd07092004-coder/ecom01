@@ -69,7 +69,7 @@ Do not place plaintext passwords in SQL or logs. The login endpoint remains `POS
 #### Database Tables & Relationships
 
 - **`categories`**: Stores normalized categories (`id`, `name`, `slug`, `created_at`, `updated_at`) with case-insensitive uniqueness on `lower(name)` and unique `slug`.
-- **`items.category_id`**: Nullable foreign key (`ON DELETE SET NULL`) referencing `categories.id` (one Category -> many Products). Migration `h6c7d8e9f0a1` backfills categories using trimmed, case-insensitive matching while preserving every product's legacy `items.category` string. Creating or updating items via `/items/` synchronizes both `category` and `category_id`.
+- **`items.category_id`**: Nullable foreign key (`ON DELETE SET NULL`) referencing `categories.id` (one Category -> many Products). Migration `h6c7d8e9f0a1` backfills categories using trimmed, case-insensitive matching while preserving every product's legacy `items.category` string. Creating or updating items via `/items/` synchronizes both `category` and `category_id` (and rejects conflicting `category` + `category_id` with `400`).
 - **`product_images`** (`items.id` FK, `ON DELETE CASCADE`) and **`category_images`** (`categories.id` FK, `ON DELETE CASCADE`): Store metadata (`storage_key`, `original_filename`, `content_type`, `size_bytes`, `is_primary`, `sort_order`, `created_at`, `updated_at`) with partial unique indexes ensuring at most one primary image per product or category.
 
 #### Persistent Storage & Environment Variables
@@ -80,9 +80,13 @@ Do not place plaintext passwords in SQL or logs. The login endpoint remains `POS
 - **Allowed formats**: `JPEG`, `PNG`, and `WEBP` verified by actual Pillow decoding (SVG, HTML, executables, and corrupted files are rejected).
 - **Docker persistence**: Both `docker-compose.yml` and `.gitlab-ci.yml` mount named volume `jugnuarts_media:/app/media` so uploaded images survive container rebuilds, restarts, and rollbacks. Never run `docker volume rm` on `jugnuarts_media`.
 
-#### Admin Image Endpoints (`Authorization: Bearer <admin-token>`)
+#### Admin Category CRUD & Image Endpoints (`Authorization: Bearer <admin-token>`)
 
-- `GET /admin/categories`: Lists category `id`, `name`, and `slug` so admins can look up category IDs before uploading category images.
+- `POST /admin/categories`: Create category (`201`; auto-generates slug when omitted; `409` on duplicate name/slug).
+- `GET /admin/categories`: List all categories with `product_count` and `primary_image_url`.
+- `GET /admin/categories/{category_id}`: Get category details including `images` and `product_count` (`404` if missing).
+- `PATCH /admin/categories/{category_id}`: Partial update (`name`/`slug`); renaming transactionally updates `items.category` on all linked products while keeping their `category_id` intact (`409` on conflict, `404` if missing).
+- `DELETE /admin/categories/{category_id}`: Returns `409` if products remain linked; otherwise deletes the category, its `category_images` rows, and its physical files (`204`).
 - `POST /admin/products/{product_id}/images` | `GET` | `PUT /{image_id}` | `DELETE /{image_id}`
 - `POST /admin/categories/{category_id}/images` | `GET` | `PUT /{image_id}` | `DELETE /{image_id}`
 

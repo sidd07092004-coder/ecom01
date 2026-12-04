@@ -1,9 +1,11 @@
 # src/routers/admin.py
 
+from datetime import datetime, timezone
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -17,18 +19,23 @@ from ..models.product_image import ProductImage
 from ..models.user import User
 from ..schemas.item import ItemInDBAdmin
 from ..schemas.media import (
+    AdminCategoryDetailResponse,
     AdminCategoryResponse,
+    CategoryCreate,
     CategoryImageResponse,
+    CategoryUpdate,
     ProductImageResponse,
 )
 from ..schemas.order import OrderInDB
 from ..schemas.user import UserInDB, UserUpdateAdmin
+from ..services.category_service import slugify_category_name
 from ..services.image_crud import (
     delete_image_record,
     list_image_records,
     replace_image_record,
     upload_image_record,
 )
+from ..services.media_storage import delete_storage_file
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
 
@@ -188,16 +195,306 @@ async def search_admin_orders(
     return result.scalars().unique().all()
 
 
+def _resolve_category_primary_url(category: Category) -> Optional[str]:
+    images = list(category.images or [])
+    primary = next((img for img in images if img.is_primary), None)
+    if primary is not None:
+        return primary.image_url
+    if images:
+        return images[0].image_url
+    return None
+
+
+def _build_admin_category_response(
+    category: Category,
+    product_count: int,
+) -> AdminCategoryResponse:
+    return AdminCategoryResponse(
+        id=category.id,
+        name=category.name,
+        slug=category.slug,
+        product_count=product_count,
+        primary_image_url=_resolve_category_primary_url(category),
+        created_at=category.created_at,
+        updated_at=category.updated_at,
+    )
+
+
+@router.post(
+    "/categories",
+    response_model=AdminCategoryResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_admin_category(
+    payload: CategoryCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_admin_user),
+):
+    """
+    Create a new product category with case-insensitive name uniqueness and unique slug.
+    """
+    final_slug = payload.slug or slugify_category_name(payload.name)
+
+    existing_name = (
+        await db.execute(
+            select(Category.id).where(func.lower(Category.name) == payload.name.lower())
+        )
+    ).scalar_one_or_none()
+    if existing_name is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Category '{payload.name}' already exists.",
+        )
+
+    existing_slug = (
+        await db.execute(select(Category.id).where(Category.slug == final_slug))
+    ).scalar_one_or_none()
+    if existing_slug is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Category slug '{final_slug}' is already in use.",
+        )
+
+    category = Category(name=payload.name, slug=final_slug)
+    try:
+        db.add(category)
+        await db.commit()
+        await db.refresh(category, attribute_names=["id", "images", "created_at", "updated_at"])
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Category name or slug already exists.",
+        ) from exc
+
+    return _build_admin_category_response(category, product_count=0)
+
+
 @router.get("/categories", response_model=List[AdminCategoryResponse])
 async def list_admin_categories(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_admin_user),
 ):
     """
-    Lists all categories with IDs and names so administrators can manage category images.
+    Lists all categories with product counts and primary category image URLs.
     """
-    result = await db.execute(select(Category).order_by(Category.name.asc(), Category.id.asc()))
-    return result.scalars().all()
+    count_subq = (
+        select(Item.category_id, func.count(Item.id).label("product_count"))
+        .where(Item.category_id.is_not(None))
+        .group_by(Item.category_id)
+        .subquery()
+    )
+    stmt = (
+        select(
+            Category,
+            func.coalesce(count_subq.c.product_count, 0).label("product_count"),
+        )
+        .outerjoin(count_subq, Category.id == count_subq.c.category_id)
+        .options(selectinload(Category.images))
+        .order_by(Category.name.asc(), Category.id.asc())
+    )
+    rows = (await db.execute(stmt)).all()
+    return [
+        _build_admin_category_response(category, int(product_count or 0))
+        for category, product_count in rows
+    ]
+
+
+@router.get("/categories/{category_id}", response_model=AdminCategoryDetailResponse)
+async def get_admin_category(
+    category_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_admin_user),
+):
+    """
+    Retrieve full category details, image metadata, and associated product count.
+    """
+    category = (
+        await db.execute(
+            select(Category)
+            .options(selectinload(Category.images))
+            .where(Category.id == category_id)
+        )
+    ).scalars().first()
+    if category is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Category not found",
+        )
+
+    product_count = int(
+        (
+            await db.execute(
+                select(func.count(Item.id)).where(Item.category_id == category_id)
+            )
+        ).scalar_one()
+        or 0
+    )
+    images = list(category.images or [])
+    return AdminCategoryDetailResponse(
+        id=category.id,
+        name=category.name,
+        slug=category.slug,
+        product_count=product_count,
+        primary_image_url=_resolve_category_primary_url(category),
+        images=[CategoryImageResponse.model_validate(img) for img in images],
+        created_at=category.created_at,
+        updated_at=category.updated_at,
+    )
+
+
+@router.patch("/categories/{category_id}", response_model=AdminCategoryResponse)
+async def update_admin_category(
+    category_id: int,
+    payload: CategoryUpdate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_admin_user),
+):
+    """
+    Update a category name and/or slug, transactionally synchronizing all linked products'
+    legacy category strings while preserving their category_id link.
+    """
+    category = (
+        await db.execute(
+            select(Category)
+            .options(selectinload(Category.images))
+            .where(Category.id == category_id)
+        )
+    ).scalars().first()
+    if category is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Category not found",
+        )
+
+    update_data = payload.model_dump(exclude_unset=True)
+    if not update_data:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No fields provided to update.",
+        )
+
+    if "name" in update_data and update_data["name"] is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Category name must not be null.",
+        )
+    if "slug" in update_data and update_data["slug"] is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Category slug must not be null.",
+        )
+
+    if "name" in update_data:
+        new_name = update_data["name"]
+        conflict_name = (
+            await db.execute(
+                select(Category.id).where(
+                    func.lower(Category.name) == new_name.lower(),
+                    Category.id != category_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if conflict_name is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Category '{new_name}' already exists.",
+            )
+
+    if "slug" in update_data:
+        new_slug = update_data["slug"]
+        conflict_slug = (
+            await db.execute(
+                select(Category.id).where(
+                    Category.slug == new_slug,
+                    Category.id != category_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if conflict_slug is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Category slug '{new_slug}' is already in use.",
+            )
+
+    try:
+        if "name" in update_data:
+            category.name = update_data["name"]
+            await db.execute(
+                update(Item)
+                .where(Item.category_id == category_id)
+                .values(category=update_data["name"])
+            )
+        if "slug" in update_data:
+            category.slug = update_data["slug"]
+
+        category.updated_at = datetime.now(timezone.utc)
+        await db.commit()
+        await db.refresh(category, attribute_names=["images", "updated_at"])
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Category name or slug already exists.",
+        ) from exc
+
+    product_count = int(
+        (
+            await db.execute(
+                select(func.count(Item.id)).where(Item.category_id == category_id)
+            )
+        ).scalar_one()
+        or 0
+    )
+    return _build_admin_category_response(category, product_count=product_count)
+
+
+@router.delete("/categories/{category_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_admin_category(
+    category_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_admin_user),
+):
+    """
+    Safely delete an unused category and its uploaded category images.
+    Returns HTTP 409 if any products are still assigned to this category.
+    """
+    category = (
+        await db.execute(
+            select(Category)
+            .options(selectinload(Category.images))
+            .where(Category.id == category_id)
+        )
+    ).scalars().first()
+    if category is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Category not found",
+        )
+
+    linked_products = int(
+        (
+            await db.execute(
+                select(func.count(Item.id)).where(Item.category_id == category_id)
+            )
+        ).scalar_one()
+        or 0
+    )
+    if linked_products > 0:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Cannot delete category while {linked_products} product(s) are assigned to it. "
+                "Please reassign those products to another category first."
+            ),
+        )
+
+    storage_keys = [img.storage_key for img in category.images]
+    await db.delete(category)
+    await db.commit()
+
+    for key in storage_keys:
+        delete_storage_file(key)
 
 
 @router.post(

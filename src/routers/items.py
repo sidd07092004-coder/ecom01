@@ -19,6 +19,68 @@ from ..services.media_storage import delete_storage_file
 router = APIRouter(prefix="/items", tags=["Items"])
 
 
+async def _sync_item_category_fields(
+    db: AsyncSession,
+    *,
+    has_category_name: bool,
+    raw_category: Optional[str],
+    has_category_id: bool,
+    category_id: Optional[int],
+) -> tuple[Optional[str], Optional[int]]:
+    """Resolve and validate synchronized `(category_name, category_id)` values."""
+    cleaned_name = raw_category.strip() if isinstance(raw_category, str) else None
+    name_is_nonempty = bool(cleaned_name)
+
+    # Both name and ID provided -> validate consistency
+    if has_category_name and has_category_id:
+        if category_id is None and not name_is_nonempty:
+            return None, None
+        if category_id is None or not name_is_nonempty:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provided category name and category_id are inconsistent.",
+            )
+        category_obj = (
+            await db.execute(select(Category).where(Category.id == category_id))
+        ).scalars().first()
+        if category_obj is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Category not found",
+            )
+        if category_obj.name.strip().lower() != cleaned_name.lower():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provided category name and category_id refer to different categories.",
+            )
+        return category_obj.name, category_obj.id
+
+    # Only category_id provided
+    if has_category_id:
+        if category_id is None:
+            return None, None
+        category_obj = (
+            await db.execute(select(Category).where(Category.id == category_id))
+        ).scalars().first()
+        if category_obj is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Category not found",
+            )
+        return category_obj.name, category_obj.id
+
+    # Only category name provided
+    if has_category_name:
+        if not name_is_nonempty:
+            return None, None
+        category_obj = await resolve_or_create_category(db, cleaned_name)
+        if category_obj is None:
+            return None, None
+        return category_obj.name, category_obj.id
+
+    return None, None
+
+
 @router.post("/", response_model=ItemInDBPublic, status_code=status.HTTP_201_CREATED)
 async def create_item(
     item: ItemCreate,
@@ -29,24 +91,18 @@ async def create_item(
     Creates a new item and synchronizes its Category relationship. Only accessible by admins.
     """
     payload = item.model_dump()
+    raw_category = payload.pop("category", None)
     category_id = payload.pop("category_id", None)
 
-    if category_id is not None:
-        category_obj = (
-            await db.execute(select(Category).where(Category.id == category_id))
-        ).scalars().first()
-        if category_obj is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Category not found",
-            )
-        if not (payload.get("category") or "").strip():
-            payload["category"] = category_obj.name
-    else:
-        category_obj = await resolve_or_create_category(db, payload.get("category"))
-        category_id = category_obj.id if category_obj is not None else None
+    synced_name, synced_id = await _sync_item_category_fields(
+        db,
+        has_category_name="category" in item.model_fields_set and raw_category is not None,
+        raw_category=raw_category,
+        has_category_id="category_id" in item.model_fields_set and category_id is not None,
+        category_id=category_id,
+    )
 
-    new_item = Item(**payload, category_id=category_id)
+    new_item = Item(**payload, category=synced_name, category_id=synced_id)
     db.add(new_item)
     await db.commit()
     await db.refresh(new_item, attribute_names=["id", "images", "created_at"])
@@ -180,28 +236,24 @@ async def update_item(
         )
 
     update_data = item.model_dump(exclude_unset=True)
+    has_category_name = "category" in update_data
+    raw_category = update_data.pop("category", None)
     has_category_id = "category_id" in update_data
     explicit_category_id = update_data.pop("category_id", None)
 
     for key, value in update_data.items():
         setattr(db_item, key, value)
 
-    if has_category_id and explicit_category_id is not None and "category" not in update_data:
-        category_obj = (
-            await db.execute(select(Category).where(Category.id == explicit_category_id))
-        ).scalars().first()
-        if category_obj is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Category not found",
-            )
-        db_item.category_id = category_obj.id
-        db_item.category = category_obj.name
-    elif "category" in update_data:
-        category_obj = await resolve_or_create_category(db, update_data["category"])
-        db_item.category_id = category_obj.id if category_obj is not None else None
-    elif has_category_id and explicit_category_id is None:
-        db_item.category_id = None
+    if has_category_name or has_category_id:
+        synced_name, synced_id = await _sync_item_category_fields(
+            db,
+            has_category_name=has_category_name,
+            raw_category=raw_category,
+            has_category_id=has_category_id,
+            category_id=explicit_category_id,
+        )
+        db_item.category = synced_name
+        db_item.category_id = synced_id
 
     await db.commit()
     await db.refresh(db_item, attribute_names=["images"])

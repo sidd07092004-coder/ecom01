@@ -23,10 +23,18 @@ class ItemBase(BaseModel):
 class ItemCreate(ItemBase):
     """
     Pydantic schema for creating a new item.
+    Accepts `category`, `category_id`, or both (consistent).
     """
-    category: str
+    category: Optional[str] = None
     stock: int
     category_id: Optional[int] = None
+
+    @model_validator(mode="after")
+    def _require_category_or_id(self) -> "ItemCreate":
+        has_name = bool(self.category and self.category.strip())
+        if not has_name and self.category_id is None:
+            raise ValueError("Either category or category_id is required.")
+        return self
 
 
 class ItemUpdate(ItemBase):

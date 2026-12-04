@@ -1,9 +1,10 @@
 """Pydantic schemas for category, product image, category image, and public endpoints."""
 
+import re
 from datetime import datetime
 from typing import List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class PublicImageResponse(BaseModel):
@@ -39,14 +40,82 @@ class CategoryImageResponse(PublicImageResponse):
     model_config = ConfigDict(from_attributes=True)
 
 
+class CategoryCreate(BaseModel):
+    """Admin payload for creating a product category."""
+
+    name: str
+    slug: Optional[str] = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Category name must not be empty.")
+        return trimmed
+
+    @field_validator("slug")
+    @classmethod
+    def _validate_slug(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Category slug must not be empty when provided.")
+        normalized = re.sub(r"[^a-z0-9]+", "-", trimmed.lower()).strip("-")
+        if not normalized:
+            raise ValueError("Category slug must contain alphanumeric characters.")
+        return normalized
+
+
+class CategoryUpdate(BaseModel):
+    """Admin payload for partially updating an existing category."""
+
+    name: Optional[str] = None
+    slug: Optional[str] = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Category name must not be empty.")
+        return trimmed
+
+    @field_validator("slug")
+    @classmethod
+    def _validate_slug(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Category slug must not be empty when provided.")
+        normalized = re.sub(r"[^a-z0-9]+", "-", trimmed.lower()).strip("-")
+        if not normalized:
+            raise ValueError("Category slug must contain alphanumeric characters.")
+        return normalized
+
+
 class AdminCategoryResponse(BaseModel):
-    """Admin category summary so administrators can discover category IDs."""
+    """Admin category summary with product count and primary image URL."""
 
     id: int
     name: str
     slug: str
+    product_count: int = 0
+    primary_image_url: Optional[str] = None
     created_at: datetime
     updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AdminCategoryDetailResponse(AdminCategoryResponse):
+    """Admin category detail response including all category image records."""
+
+    images: List[CategoryImageResponse] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
 
