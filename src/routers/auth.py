@@ -1,12 +1,50 @@
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from ..database import get_db
-from ..dependencies import get_current_user
+from ..dependencies import bearer_scheme, get_current_user
+from ..models.revoked_token import RevokedToken
 from ..models.user import User
-from ..schemas.user import UserCreate, UserInDB, Token, UserLogin, UserProfileMeResponse, UserUpdate, UserUpdateAddress
+from ..schemas.user import (
+    Token,
+    UserCreate,
+    UserInDB,
+    UserLogin,
+    UserProfileMeResponse,
+    UserUpdate,
+    UserUpdateAddress,
+)
 from ..auth.hashing import hash_password, verify_password
-from ..auth.jwt_handler import create_access_token
+from ..auth.jwt_handler import (
+    create_access_token,
+    decode_access_token,
+    get_token_expiration,
+)
+
+REVOKED_TOKEN_CLEANUP_BATCH_SIZE = 500
+
+
+async def cleanup_expired_revoked_tokens(
+    db: AsyncSession,
+    *,
+    limit: int = REVOKED_TOKEN_CLEANUP_BATCH_SIZE,
+    now: datetime | None = None,
+) -> int:
+    """Safely delete up to `limit` expired revocation records without touching active tokens."""
+    cutoff = now or datetime.now(timezone.utc)
+    expired_jtis_subquery = (
+        select(RevokedToken.jti)
+        .where(RevokedToken.expires_at <= cutoff)
+        .order_by(RevokedToken.expires_at.asc())
+        .limit(limit)
+    )
+    result = await db.execute(
+        delete(RevokedToken).where(RevokedToken.jti.in_(expired_jtis_subquery))
+    )
+    return int(result.rowcount or 0)
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
@@ -91,8 +129,53 @@ async def login(user_credentials: UserLogin, db: AsyncSession = Depends(get_db))
 
 
 @router.post("/logout")
-async def logout(current_user: User = Depends(get_current_user)):
-    print(f"User '{current_user.email}' logged out (client-side token discard).")
+async def logout(
+    token_creds: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Revokes the current JWT access token in the database so it cannot be reused.
+    """
+    try:
+        payload = decode_access_token(token_creds.credentials)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+    jti = payload.get("jti")
+    if not isinstance(jti, str) or not jti.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    expires_at = get_token_expiration(payload)
+
+    try:
+        await cleanup_expired_revoked_tokens(db)
+        db.add(
+            RevokedToken(
+                jti=jti,
+                user_id=current_user.id,
+                expires_at=expires_at,
+            )
+        )
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+    except SQLAlchemyError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to revoke session token",
+        ) from exc
+
+    print(f"User '{current_user.email}' logged out (token revoked).")
     return {"message": "Logged out successfully. Please discard your token."}
 
 

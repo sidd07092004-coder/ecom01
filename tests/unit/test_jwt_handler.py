@@ -94,6 +94,21 @@ class TestCreateAccessToken:
         assert decoded["user_id"] == 123
         assert decoded["custom_claim"] == "custom_value"
 
+    def test_create_access_token_includes_unique_jti(self):
+        """Test that each created access token has a distinct jti claim."""
+        from src.auth.jwt_handler import create_access_token, decode_access_token
+
+        data = {"email": "test@example.com", "is_admin": False}
+        token_one = create_access_token(data)
+        token_two = create_access_token(data)
+
+        decoded_one = decode_access_token(token_one)
+        decoded_two = decode_access_token(token_two)
+
+        assert isinstance(decoded_one.get("jti"), str) and decoded_one["jti"]
+        assert isinstance(decoded_two.get("jti"), str) and decoded_two["jti"]
+        assert decoded_one["jti"] != decoded_two["jti"]
+
 
 class TestDecodeAccessToken:
     """Tests for the decode_access_token function."""

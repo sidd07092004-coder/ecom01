@@ -30,3 +30,9 @@ class User(Base):
     # Relationships
     orders = relationship("Order", back_populates="user")
     cart_items = relationship("CartItem", back_populates="user")
+    revoked_tokens = relationship(
+        "RevokedToken",
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )

@@ -104,13 +104,15 @@ def test_migration_skips_index_and_reports_duplicates_without_modifying_rows(tmp
     engine.dispose()
 
 
-def test_alembic_single_head_includes_unique_email_migration():
+def test_alembic_single_head_includes_latest_migrations():
     from alembic.script import ScriptDirectory
 
     config = Config(str(REPO_ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(REPO_ROOT / "alembic"))
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["f4a5b6c7d8e9"]
+    assert script.get_heads() == ["g5b6c7d8e9f0"]
+    revisions = {rev.revision for rev in script.walk_revisions()}
+    assert {"f4a5b6c7d8e9", "g5b6c7d8e9f0"}.issubset(revisions)
 
 
 def test_gitlab_ci_validates_vars_and_runs_preflight_before_replacement():
