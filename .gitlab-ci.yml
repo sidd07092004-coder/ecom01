@@ -28,7 +28,7 @@ jugnu-arts-backend-build-and-deploy:
     - docker network inspect "${NETWORK_NAME}" >/dev/null 2>&1 || docker network create "${NETWORK_NAME}"
     - docker build -t "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" -f "${BACKEND_DOCKERFILE}" "${BACKEND_CONTEXT}"
     - |
-      docker run --rm -i --network "${NETWORK_NAME}" \
+      docker run --rm -i --entrypoint python --network "${NETWORK_NAME}" \
         -e DATABASE_URL \
         "${IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}" python - <<'PY'
       import asyncio
