@@ -1,4 +1,4 @@
-"""Idempotently seed the initial Jugnu Arts administrator."""
+"""Idempotently seed a configured Jugnu Arts administrator."""
 
 import asyncio
 import os
@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from dotenv import load_dotenv
 from pydantic import EmailStr, TypeAdapter, ValidationError
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,7 +20,7 @@ from src.models import User  # noqa: E402
 
 DEFAULT_ADMIN_EMAIL = "admin@example.com"
 DEFAULT_ADMIN_NAME = "Administrator"
-ADMIN_LOCK_NAME = "jugnuarts-initial-admin-seed"
+ADMIN_LOCK_NAME = "jugnuarts-admin-seed"
 
 
 @dataclass(frozen=True)
@@ -31,7 +31,15 @@ class SeedResult:
     user_id: int | None = None
 
 
-async def acquire_initial_admin_lock(db: AsyncSession) -> None:
+def normalize_email(email: str) -> str:
+    """Normalize an email address for case-insensitive matching and storage."""
+    normalized = email.strip().lower()
+    if not normalized:
+        raise ValueError("Admin email must not be empty.")
+    return normalized
+
+
+async def acquire_admin_seed_lock(db: AsyncSession) -> None:
     """Serialize concurrent seed executions with PostgreSQL transaction locks."""
     bind = db.get_bind()
     if bind.dialect.name == "postgresql":
@@ -41,67 +49,89 @@ async def acquire_initial_admin_lock(db: AsyncSession) -> None:
         )
 
 
-async def seed_admin(db: AsyncSession, *, email: str, password: str) -> SeedResult:
-    async with db.begin():
-        await acquire_initial_admin_lock(db)
+# Backward-compatible alias for any callers importing the previous helper name.
+acquire_initial_admin_lock = acquire_admin_seed_lock
 
-        normalized_email = email.lower()
-        email_result = await db.execute(
-            select(User).where(text("LOWER(users.email) = LOWER(:email)")),
-            {"email": normalized_email},
-        )
-        email_user = email_result.scalars().first()
 
-        if email_user is not None:
-            if not email_user.is_admin:
-                return SeedResult(
-                    created=False,
-                    existing_email=email_user.email,
-                    reason="email_exists",
-                )
-            return SeedResult(
-                created=False,
-                existing_email=email_user.email,
-                reason="admin_exists",
-                user_id=email_user.id,
-            )
+async def _lookup_user_by_email(db: AsyncSession, normalized_email: str) -> User | None:
+    """Find an existing user by case-insensitive email comparison."""
+    result = await db.execute(
+        select(User)
+        .where(func.lower(User.email) == normalized_email)
+        .order_by(User.id)
+    )
+    matches = result.scalars().all()
+    if not matches:
+        return None
+    for user in matches:
+        if user.is_admin:
+            return user
+    return matches[0]
 
-        admin_result = await db.execute(
-            select(User)
-            .where(User.is_admin.is_(True))
-            .order_by(User.id)
-            .limit(1)
-        )
-        existing_admin = admin_result.scalars().first()
-        if existing_admin is not None:
-            return SeedResult(
-                created=False,
-                existing_email=existing_admin.email,
-                reason="admin_exists",
-                user_id=existing_admin.id,
-            )
 
-        admin = User(
-            email=email,
-            hashed_password=hash_password(password),
-            is_admin=True,
-            Name=os.getenv("ADMIN_SEED_NAME", DEFAULT_ADMIN_NAME).strip()
-            or DEFAULT_ADMIN_NAME,
-            Phone_Number=None,
-        )
-        db.add(admin)
-
-        try:
-            await db.flush()
-        except IntegrityError:
-            raise
-
+def _existing_user_result(user: User) -> SeedResult:
+    if not user.is_admin:
         return SeedResult(
-            created=True,
-            existing_email=email,
-            reason="created",
-            user_id=admin.id,
+            created=False,
+            existing_email=user.email,
+            reason="email_exists",
+            user_id=user.id,
         )
+    return SeedResult(
+        created=False,
+        existing_email=user.email,
+        reason="admin_exists",
+        user_id=user.id,
+    )
+
+
+async def seed_admin(
+    db: AsyncSession,
+    *,
+    email: str,
+    password: str,
+    name: str | None = None,
+) -> SeedResult:
+    """Idempotently create the configured admin account regardless of other admins."""
+    normalized_email = normalize_email(email)
+    if not password or not password.strip():
+        raise ValueError("Admin password must not be empty.")
+
+    resolved_name = (
+        (name if name is not None else os.getenv("ADMIN_SEED_NAME", DEFAULT_ADMIN_NAME)).strip()
+        or DEFAULT_ADMIN_NAME
+    )
+
+    try:
+        async with db.begin():
+            await acquire_admin_seed_lock(db)
+
+            existing_user = await _lookup_user_by_email(db, normalized_email)
+            if existing_user is not None:
+                return _existing_user_result(existing_user)
+
+            admin = User(
+                email=normalized_email,
+                hashed_password=hash_password(password),
+                is_admin=True,
+                Name=resolved_name,
+                Phone_Number=None,
+            )
+            db.add(admin)
+            await db.flush()
+
+            return SeedResult(
+                created=True,
+                existing_email=admin.email,
+                reason="created",
+                user_id=admin.id,
+            )
+    except IntegrityError:
+        async with db.begin():
+            existing_user = await _lookup_user_by_email(db, normalized_email)
+            if existing_user is not None:
+                return _existing_user_result(existing_user)
+        raise
 
 
 def read_configuration() -> tuple[str, str]:
@@ -109,7 +139,7 @@ def read_configuration() -> tuple[str, str]:
     password = os.getenv("ADMIN_SEED_PASSWORD", "")
 
     try:
-        email = str(TypeAdapter(EmailStr).validate_python(raw_email)).lower()
+        email = normalize_email(str(TypeAdapter(EmailStr).validate_python(raw_email)))
     except ValidationError as exc:
         raise ValueError("ADMIN_SEED_EMAIL must be a valid email address.") from exc
 
@@ -120,16 +150,14 @@ def read_configuration() -> tuple[str, str]:
 
 
 async def verify_existing_password(db: AsyncSession, *, email: str, password: str) -> bool:
-    result = await db.execute(
-        select(User).where(text("LOWER(users.email) = LOWER(:email)")),
-        {"email": email},
-    )
-    user = result.scalars().first()
-    return bool(
-        user
-        and user.is_admin
-        and verify_password(password, user.hashed_password)
-    )
+    normalized_email = normalize_email(email)
+    user = await _lookup_user_by_email(db, normalized_email)
+    if not user or not user.is_admin or not user.hashed_password:
+        return False
+    try:
+        return bool(verify_password(password, user.hashed_password))
+    except (ValueError, TypeError):
+        return False
 
 
 async def run() -> int:
@@ -141,18 +169,32 @@ async def run() -> int:
 
             if seeded.reason == "email_exists":
                 print(
-                    "Configured admin email belongs to a non-admin account. "
+                    f"Configured admin email '{seeded.existing_email}' belongs to a non-admin account. "
                     "No account was changed or promoted."
                 )
                 return 1
 
             if seeded.reason == "admin_exists":
-                print("An admin account already exists. No account was changed.")
+                matches_configured_password = await verify_existing_password(
+                    db,
+                    email=email,
+                    password=password,
+                )
+                if matches_configured_password:
+                    print(
+                        "Configured admin account already exists. "
+                        "Existing account and password were preserved."
+                    )
+                else:
+                    print(
+                        "Configured admin account already exists; existing password differs from "
+                        "the configured seed password and was preserved (no reset performed)."
+                    )
                 print(f"Existing admin email: {seeded.existing_email}")
                 return 0
 
             if seeded.created:
-                print("Initial admin account created.")
+                print(f"Admin account created: {seeded.existing_email}")
 
                 verified = await verify_existing_password(
                     db,

@@ -1,6 +1,6 @@
 # src/models/user.py
 
-from sqlalchemy import Column, Integer, String, Boolean, DateTime
+from sqlalchemy import Column, Integer, String, Boolean, DateTime, Index
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from ..database import Base
@@ -22,6 +22,10 @@ class User(Base):
     State = Column(String, nullable=True)
     Zip = Column(String, nullable=True)
     Name = Column(String, nullable=False)
+
+    __table_args__ = (
+        Index("uq_users_email_lower", func.lower(email), unique=True),
+    )
 
     # Relationships
     orders = relationship("Order", back_populates="user")

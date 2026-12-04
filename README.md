@@ -42,7 +42,7 @@ For production, configure protected and masked GitLab CI/CD variables for `DATAB
 
 The seeder:
 
-- creates the configured admin only when no admin exists;
+- creates the configured admin whenever that email does not exist, even if other admins already exist;
 - preserves an existing admin and existing password;
 - reports a conflict without promoting a non-admin whose email matches;
 - verifies the stored password hash;
