@@ -57,6 +57,27 @@ docker exec jugnu-arts-postgres-local psql -U jugnuartsadmin -d jugnuarts \
 
 Do not place plaintext passwords in SQL or logs. The login endpoint remains `POST /auth/login`; invalid credentials continue to return `400 Incorrect email or password`.
 
+### Running PostgreSQL Concurrency Integration Tests Safely
+
+`tests/integration/test_postgres_concurrency.py` resets its target database schema (`DROP SCHEMA public CASCADE`) before running Alembic migrations and real PostgreSQL `FOR UPDATE` row-locking tests. Safety guards refuse execution unless **both** `TEST_POSTGRES_URL` points to an explicitly named test database (such as `*_test`, never `jugnuarts` or any production/live name) **and** `JUGNU_ALLOW_TEST_DB_RESET=1` is set. It never falls back to `DATABASE_URL`.
+
+Run against a dedicated disposable PostgreSQL container:
+
+```sh
+docker run -d --rm --name jugnu-concurrency-test-pg \
+  -e POSTGRES_USER=postgres \
+  -e POSTGRES_PASSWORD=testpass \
+  -e POSTGRES_DB=jugnu_test \
+  -p 127.0.0.1:15432:5432 \
+  postgres:16-alpine
+
+TEST_POSTGRES_URL="postgresql+asyncpg://postgres:testpass@127.0.0.1:15432/jugnu_test" \
+  JUGNU_ALLOW_TEST_DB_RESET=1 \
+  pytest tests/integration/test_postgres_concurrency.py -v
+
+docker rm -f jugnu-concurrency-test-pg
+```
+
 ### Authentication Profile, Logout Revocation, and Cart Updates
 
 - **`GET /auth/profile/me`**: Returns the authenticated user's safe profile (`id`, `email`, `Name`, `Phone_Number`, `is_admin`, `created_at`, and nested `Address: {"line1", "city", "state", "zip"}`) mapped from existing `users` columns (`Address`, `City`, `State`, `Zip`) via `get_current_user`, excluding `hashed_password` and tokens.

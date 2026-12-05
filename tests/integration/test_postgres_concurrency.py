@@ -1,15 +1,35 @@
-"""Real PostgreSQL integration tests for FOR UPDATE row-locking concurrency on cart and checkout."""
+"""Real PostgreSQL integration tests for FOR UPDATE row-locking concurrency on cart and checkout.
+
+Safeguards:
+    The ``pg_env`` fixture resets the target database schema via
+    ``DROP SCHEMA public CASCADE``. To protect live/production databases, both
+    ``TEST_POSTGRES_URL`` (pointing to an explicitly named test database such as
+    ``*_test``) and ``JUGNU_ALLOW_TEST_DB_RESET=1`` are required before any
+    connection is opened. This module never falls back to ``DATABASE_URL``.
+
+Safe command (using an isolated disposable PostgreSQL container):
+    docker run -d --rm --name jugnu-concurrency-test-pg \\
+      -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=testpass -e POSTGRES_DB=jugnu_test \\
+      -p 127.0.0.1:15432:5432 postgres:16-alpine
+    TEST_POSTGRES_URL="postgresql+asyncpg://postgres:testpass@127.0.0.1:15432/jugnu_test" \\
+      JUGNU_ALLOW_TEST_DB_RESET=1 pytest tests/integration/test_postgres_concurrency.py -v
+    docker rm -f jugnu-concurrency-test-pg
+"""
 
 import asyncio
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import func, select, text
+from sqlalchemy.engine.url import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from src.auth.hashing import hash_password
@@ -28,18 +48,124 @@ from src.models import (
 )
 from src.services import locking
 
-TEST_POSTGRES_URL = os.getenv("TEST_POSTGRES_URL")
+TEST_URL_ENV_VAR = "TEST_POSTGRES_URL"
+ALLOW_RESET_ENV_VAR = "JUGNU_ALLOW_TEST_DB_RESET"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-pytestmark = pytest.mark.skipif(
-    not TEST_POSTGRES_URL,
-    reason="Set TEST_POSTGRES_URL to execute real PostgreSQL row-locking concurrency tests.",
+_FORBIDDEN_EXACT_DB_NAMES = frozenset(
+    {
+        "postgres",
+        "template0",
+        "template1",
+        "jugnuarts",
+        "jugnu",
+        "app",
+        "main",
+        "defaultdb",
+    }
+)
+_FORBIDDEN_DB_TOKENS = frozenset(
+    {
+        "prod",
+        "production",
+        "live",
+        "staging",
+        "stage",
+        "prd",
+        "uat",
+        "primary",
+        "master",
+        "release",
+    }
+)
+
+requires_test_postgres_url = pytest.mark.skipif(
+    not os.getenv(TEST_URL_ENV_VAR),
+    reason=(
+        "Set TEST_POSTGRES_URL and JUGNU_ALLOW_TEST_DB_RESET=1 to execute "
+        "real PostgreSQL row-locking concurrency tests."
+    ),
 )
 
 
+def validate_disposable_test_postgres_env(
+    pg_url: str | None = None,
+    *,
+    allow_reset: str | None = None,
+) -> str:
+    """
+    Validate explicit reset opt-in and disposable test database URL before creating
+    any SQLAlchemy engine or connecting. Never falls back to DATABASE_URL.
+    """
+    resolved_allow = (
+        os.getenv(ALLOW_RESET_ENV_VAR) if allow_reset is None else allow_reset
+    )
+    if resolved_allow != "1":
+        raise RuntimeError(
+            f"Refusing to run destructive PostgreSQL test reset (DROP SCHEMA public CASCADE): "
+            f"set {ALLOW_RESET_ENV_VAR}=1 explicitly for a disposable test database."
+        )
+
+    resolved_url = os.getenv(TEST_URL_ENV_VAR) if pg_url is None else pg_url
+    if not resolved_url or not resolved_url.strip():
+        raise RuntimeError(
+            f"Refusing to run PostgreSQL integration tests: {TEST_URL_ENV_VAR} is not set. "
+            "Never fall back to DATABASE_URL."
+        )
+
+    cleaned_url = resolved_url.strip()
+    try:
+        parsed = make_url(cleaned_url)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Invalid {TEST_URL_ENV_VAR}: unable to parse PostgreSQL connection URL."
+        ) from exc
+
+    if not parsed.drivername.startswith("postgresql"):
+        raise RuntimeError(
+            f"Invalid {TEST_URL_ENV_VAR} dialect '{parsed.drivername}': "
+            "only PostgreSQL URLs are permitted."
+        )
+
+    raw_db_name = (parsed.database or "").strip()
+    if not raw_db_name or "/" in raw_db_name or any(ch.isspace() for ch in raw_db_name):
+        raise RuntimeError(
+            f"Invalid {TEST_URL_ENV_VAR}: target database name '{raw_db_name}' is missing or invalid."
+        )
+
+    db_lower = raw_db_name.lower()
+    if db_lower in _FORBIDDEN_EXACT_DB_NAMES:
+        raise RuntimeError(
+            f"Refusing to reset database '{raw_db_name}': non-test/application database name is blocked."
+        )
+
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", db_lower) if tok]
+    if any(tok in _FORBIDDEN_DB_TOKENS for tok in tokens) or any(
+        bad in db_lower for bad in ("production", "staging", "release")
+    ):
+        raise RuntimeError(
+            f"Refusing to reset database '{raw_db_name}': production/live/staging naming pattern is blocked."
+        )
+
+    is_explicit_test_db = (
+        db_lower.endswith("_test")
+        or db_lower.endswith("-test")
+        or db_lower.startswith("test_")
+        or db_lower.startswith("test-")
+    )
+    if not is_explicit_test_db:
+        raise RuntimeError(
+            f"Refusing to reset database '{raw_db_name}': target database name must clearly "
+            "identify a disposable test database (e.g. end with '_test' or start with 'test_')."
+        )
+
+    return cleaned_url
+
+
 def _run_alembic_migrations_sync(pg_url: str) -> None:
+    validated_url = validate_disposable_test_postgres_env(pg_url=pg_url)
     env = os.environ.copy()
-    env["DATABASE_URL"] = pg_url
+    env["DATABASE_URL"] = validated_url
     result = subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", "head"],
         cwd=str(REPO_ROOT),
@@ -56,8 +182,8 @@ def _run_alembic_migrations_sync(pg_url: str) -> None:
 
 @pytest_asyncio.fixture
 async def pg_env():
-    assert TEST_POSTGRES_URL is not None
-    pg_url = TEST_POSTGRES_URL
+    pg_url = validate_disposable_test_postgres_env()
+
     engine = create_async_engine(pg_url, pool_size=10, max_overflow=10)
     async with engine.begin() as conn:
         await conn.execute(text("DROP SCHEMA public CASCADE"))
@@ -160,6 +286,7 @@ async def _seed_pg_users_and_products(session_factory):
     }
 
 
+@requires_test_postgres_url
 @pytest.mark.asyncio
 async def test_pg_concurrent_checkout_two_users_stock_one_allows_only_one_success(pg_env):
     session_factory, _ = pg_env
@@ -223,6 +350,7 @@ async def test_pg_concurrent_checkout_two_users_stock_one_allows_only_one_succes
         ).scalar_one() == 1
 
 
+@requires_test_postgres_url
 @pytest.mark.asyncio
 async def test_pg_row_lock_blocks_second_checkout_while_first_holds_item_lock(pg_env):
     """Explicitly hold an external PostgreSQL FOR UPDATE lock on Item row while Request 2 runs."""
@@ -281,6 +409,7 @@ async def test_pg_row_lock_blocks_second_checkout_while_first_holds_item_lock(pg
             assert "Insufficient stock" in resp_b.json()["detail"]
 
 
+@requires_test_postgres_url
 @pytest.mark.asyncio
 async def test_pg_concurrent_cart_mutation_and_checkout_same_user_preserves_cart_lines(pg_env):
     """Verify User row FOR UPDATE serializes cart mutation + checkout for the same user."""
@@ -402,6 +531,7 @@ async def test_pg_concurrent_cart_mutation_and_checkout_same_user_preserves_cart
         cart_router.lock_user_for_update = orig_lock_user
 
 
+@requires_test_postgres_url
 @pytest.mark.asyncio
 async def test_pg_concurrent_multi_item_reverse_order_checkout_no_deadlock_and_cart_merge_rules(pg_env):
     session_factory, _ = pg_env
@@ -492,3 +622,187 @@ async def test_pg_concurrent_multi_item_reverse_order_checkout_no_deadlock_and_c
             item["item_id"] == item_one.id and len(item["selected_attributes"]) >= 1
             for item in winner.json()["items"]
         )
+
+
+@pytest.mark.asyncio
+async def test_pg_env_rejects_missing_opt_in_before_connection_or_reset(monkeypatch):
+    """Missing JUGNU_ALLOW_TEST_DB_RESET=1 must fail before engine creation or SQL execution."""
+    monkeypatch.setenv(
+        TEST_URL_ENV_VAR,
+        "postgresql+asyncpg://postgres:testpass@127.0.0.1:15432/jugnu_test",
+    )
+    monkeypatch.delenv(ALLOW_RESET_ENV_VAR, raising=False)
+
+    engine_calls = []
+    migration_calls = []
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "create_async_engine",
+        lambda *args, **kwargs: engine_calls.append((args, kwargs)),
+    )
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_run_alembic_migrations_sync",
+        lambda *args, **kwargs: migration_calls.append((args, kwargs)),
+    )
+
+    gen = pg_env.__wrapped__()
+    with pytest.raises(RuntimeError, match=ALLOW_RESET_ENV_VAR):
+        await gen.__anext__()
+
+    assert engine_calls == []
+    assert migration_calls == []
+
+    # Non-'1' opt-in values must also be rejected before engine creation
+    monkeypatch.setenv(ALLOW_RESET_ENV_VAR, "true")
+    gen_false = pg_env.__wrapped__()
+    with pytest.raises(RuntimeError, match=ALLOW_RESET_ENV_VAR):
+        await gen_false.__anext__()
+
+    assert engine_calls == []
+    assert migration_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unsafe_url",
+    [
+        "postgresql+asyncpg://jugnuartsadmin:secret@localhost:5432/jugnuarts",
+        "postgresql+asyncpg://postgres:secret@localhost:5432/postgres",
+        "postgresql+asyncpg://postgres:secret@localhost:5432/prod",
+        "postgresql+asyncpg://postgres:secret@localhost:5432/production",
+        "postgresql+asyncpg://postgres:secret@localhost:5432/jugnu_prod",
+        "postgresql+asyncpg://postgres:secret@localhost:5432/jugnu_live",
+        "postgresql+asyncpg://postgres:secret@localhost:5432/prod_test",
+        "postgresql+asyncpg://postgres:secret@localhost:5432/live_test",
+        "postgresql+asyncpg://postgres:secret@localhost:5432/production_test",
+        "postgresql+asyncpg://postgres:secret@localhost:5432/staging_test",
+        "postgresql+asyncpg://postgres:secret@localhost:5432/template1",
+        "postgresql+asyncpg://postgres:secret@localhost:5432/",
+        "sqlite+aiosqlite:///test.db",
+    ],
+)
+async def test_pg_env_rejects_production_or_non_test_db_before_connection(
+    monkeypatch, unsafe_url: str
+):
+    """Production, live, default, or ambiguous database URLs must fail before connecting."""
+    monkeypatch.setenv(ALLOW_RESET_ENV_VAR, "1")
+    monkeypatch.setenv(TEST_URL_ENV_VAR, unsafe_url)
+
+    engine_calls = []
+    migration_calls = []
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "create_async_engine",
+        lambda *args, **kwargs: engine_calls.append((args, kwargs)),
+    )
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_run_alembic_migrations_sync",
+        lambda *args, **kwargs: migration_calls.append((args, kwargs)),
+    )
+
+    gen = pg_env.__wrapped__()
+    with pytest.raises(RuntimeError):
+        await gen.__anext__()
+
+    assert engine_calls == []
+    assert migration_calls == []
+
+
+@pytest.mark.asyncio
+async def test_pg_env_never_falls_back_to_database_url(monkeypatch):
+    """Unset TEST_POSTGRES_URL must fail immediately even if DATABASE_URL points to a test DB."""
+    monkeypatch.setenv(ALLOW_RESET_ENV_VAR, "1")
+    monkeypatch.delenv(TEST_URL_ENV_VAR, raising=False)
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "postgresql+asyncpg://postgres:testpass@127.0.0.1:15432/jugnu_test",
+    )
+
+    engine_calls = []
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "create_async_engine",
+        lambda *args, **kwargs: engine_calls.append((args, kwargs)),
+    )
+
+    gen = pg_env.__wrapped__()
+    with pytest.raises(RuntimeError, match=TEST_URL_ENV_VAR):
+        await gen.__anext__()
+
+    assert engine_calls == []
+
+
+@pytest.mark.asyncio
+async def test_pg_env_accepts_dedicated_test_database_with_explicit_opt_in(monkeypatch):
+    """Dedicated *_test database with JUGNU_ALLOW_TEST_DB_RESET=1 passes validation and runs setup."""
+    test_url = "postgresql+asyncpg://postgres:testpass@127.0.0.1:15432/jugnu_test"
+    monkeypatch.setenv(TEST_URL_ENV_VAR, test_url)
+    monkeypatch.setenv(ALLOW_RESET_ENV_VAR, "1")
+
+    # Verify other safe test naming variants are accepted too
+    assert validate_disposable_test_postgres_env(
+        "postgresql+asyncpg://postgres:testpass@127.0.0.1:15432/jugnuarts_test",
+        allow_reset="1",
+    ).endswith("/jugnuarts_test")
+    assert validate_disposable_test_postgres_env(
+        "postgresql+asyncpg://postgres:testpass@127.0.0.1:15432/test_jugnu",
+        allow_reset="1",
+    ).endswith("/test_jugnu")
+    assert validate_disposable_test_postgres_env(
+        "postgresql+asyncpg://postgres:testpass@127.0.0.1:15432/product_test",
+        allow_reset="1",
+    ).endswith("/product_test")
+
+    executed_sql: list[str] = []
+    migrated_urls: list[str] = []
+    disposed_count = 0
+
+    class FakeBeginCtx:
+        async def __aenter__(self):
+            return SimpleNamespace(
+                execute=AsyncMock(side_effect=lambda stmt: executed_sql.append(str(stmt)))
+            )
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class FakeEngine:
+        def begin(self):
+            return FakeBeginCtx()
+
+        async def dispose(self):
+            nonlocal disposed_count
+            disposed_count += 1
+
+    created_urls: list[str] = []
+
+    def fake_create_async_engine(url, **kwargs):
+        created_urls.append(url)
+        return FakeEngine()
+
+    monkeypatch.setattr(sys.modules[__name__], "create_async_engine", fake_create_async_engine)
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_run_alembic_migrations_sync",
+        lambda url: migrated_urls.append(url),
+    )
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "async_sessionmaker",
+        lambda **kwargs: "fake_session_factory",
+    )
+
+    gen = pg_env.__wrapped__()
+    session_factory, engine = await gen.__anext__()
+    try:
+        assert session_factory == "fake_session_factory"
+        assert isinstance(engine, FakeEngine)
+        assert created_urls == [test_url, test_url]
+        assert executed_sql == ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"]
+        assert migrated_urls == [test_url]
+    finally:
+        await gen.aclose()
+
+    assert disposed_count == 2
