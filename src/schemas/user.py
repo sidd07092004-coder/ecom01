@@ -1,6 +1,6 @@
 # src/schemas/user.py
 
-from pydantic import BaseModel, ConfigDict, EmailStr, model_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 from datetime import datetime
 from typing import Optional, Union
 
@@ -67,11 +67,17 @@ class TokenData(BaseModel):
 
 
 class UserAddressInput(BaseModel):
-    """Nested address input payload for updating a user's address."""
-    line1: Optional[str] = None
-    city: Optional[str] = None
-    state: Optional[str] = None
-    zip: Optional[str] = None
+    """Nested address input payload for partially or fully updating a user's address."""
+    line1: Optional[str] = Field(default=None, description="Street address line 1")
+    city: Optional[str] = Field(default=None, description="City name")
+    state: Optional[str] = Field(default=None, description="State or region")
+    zip: Optional[str] = Field(default=None, description="Postal / ZIP code")
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {"city": "Delhi"}
+        }
+    )
 
 
 class UserAddressResponse(BaseModel):
@@ -86,13 +92,33 @@ class UserAddressResponse(BaseModel):
 
 class UserUpdateAddress(BaseModel):
     """
-    Pydantic schema for updating a user's address.
-    Supports both the preferred nested Address object and legacy flat fields.
+    Pydantic schema for partially or fully updating a user's address.
+    Preferred format uses the nested `Address` object (`{"Address": {"city": "Delhi"}}`).
+    Legacy flat fields (`Address`, `City`, `State`, `Zip`) remain supported for backward compatibility.
+    Do not mix nested and flat formats in the same request.
     """
-    Address: Optional[Union[UserAddressInput, str]] = None
-    City: Optional[str] = None
-    State: Optional[str] = None
-    Zip: Optional[str] = None
+    Address: Optional[Union[UserAddressInput, str]] = Field(
+        default=None,
+        description="Preferred nested address object (`{line1, city, state, zip}`), or legacy flat street string",
+    )
+    City: Optional[str] = Field(
+        default=None,
+        description="Legacy flat city field (do not mix with nested Address)",
+    )
+    State: Optional[str] = Field(
+        default=None,
+        description="Legacy flat state field (do not mix with nested Address)",
+    )
+    Zip: Optional[str] = Field(
+        default=None,
+        description="Legacy flat postal code field (do not mix with nested Address)",
+    )
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {"Address": {"city": "Delhi"}}
+        }
+    )
 
     @model_validator(mode="after")
     def _validate_no_mixed_address_formats(self) -> "UserUpdateAddress":
@@ -104,12 +130,57 @@ class UserUpdateAddress(BaseModel):
             )
         return self
 
+
 class UserUpdate(BaseModel):
     """
-    Pydantic schema for updating a user's details.
+    Pydantic schema for partially updating a user's profile details.
+    Only supplied fields are modified; omitted fields retain existing database values.
     """
-    Name: Optional[str]
-    email: Optional[EmailStr]
+    Name: Optional[str] = Field(
+        default=None,
+        description="Updated full name (cannot be null or blank when supplied)",
+    )
+    email: Optional[EmailStr] = Field(
+        default=None,
+        description="Updated email address (cannot be null when supplied; changing email requires re-login)",
+    )
+    Phone_Number: Optional[str] = Field(
+        default=None,
+        description="Updated unique phone number (send null to clear this nullable field)",
+    )
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {"Name": "New Name"}
+        }
+    )
+
+    @field_validator("Name")
+    @classmethod
+    def _validate_name(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            raise ValueError("Name must not be null.")
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Name must not be empty.")
+        return trimmed
+
+    @field_validator("email")
+    @classmethod
+    def _validate_email(cls, value: Optional[EmailStr]) -> Optional[EmailStr]:
+        if value is None:
+            raise ValueError("email must not be null.")
+        return value
+
+    @field_validator("Phone_Number")
+    @classmethod
+    def _validate_phone_number(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Phone_Number must not be blank; send null to clear it.")
+        return trimmed
 
 
 class UserUpdatePassword(BaseModel):

@@ -1,8 +1,8 @@
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from ..database import get_db
 from ..dependencies import bearer_scheme, get_current_user
@@ -221,16 +221,62 @@ async def get_address(current_user: User = Depends(get_current_user)):
     }
 
 
-@router.patch("/address")
+@router.patch(
+    "/address",
+    status_code=status.HTTP_200_OK,
+    summary="Partially or fully update user address",
+    responses={
+        400: {"description": "Empty update payload (no address fields supplied)"},
+        401: {"description": "Authentication credentials were missing, invalid, or revoked"},
+        422: {"description": "Validation error (e.g. mixing nested Address object with legacy flat fields)"},
+    },
+)
 async def update_address(
-    user_update: UserUpdateAddress,
+    user_update: UserUpdateAddress = Body(
+        ...,
+        openapi_examples={
+            "update_city": {
+                "summary": "Update only city (preferred nested format)",
+                "value": {"Address": {"city": "Delhi"}},
+            },
+            "update_zip": {
+                "summary": "Update only postal code (preferred nested format)",
+                "value": {"Address": {"zip": "110001"}},
+            },
+            "update_line1": {
+                "summary": "Update only street line (preferred nested format)",
+                "value": {"Address": {"line1": "New Street"}},
+            },
+            "clear_zip": {
+                "summary": "Clear a nullable address field using explicit null",
+                "value": {"Address": {"zip": None}},
+            },
+            "full_nested": {
+                "summary": "Full nested address update",
+                "value": {
+                    "Address": {
+                        "line1": "New Address",
+                        "city": "Delhi",
+                        "state": "Delhi",
+                        "zip": "110001",
+                    }
+                },
+            },
+            "legacy_flat_city": {
+                "summary": "Update only City (legacy flat format)",
+                "value": {"City": "Mumbai"},
+            },
+        },
+    ),
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
     """
-    Updates the address details for the authenticated user.
-    Accepts either a nested Address object (`{"Address": {"line1", "city", "state", "zip"}}`)
-    or legacy flat fields (`{"Address", "City", "State", "Zip"}`).
+    Partially or fully updates the address details for the authenticated user.
+    Preferred format: nested `Address` object (`{"Address": {"city": "Delhi"}}`).
+    Legacy flat fields (`{"City": "Mumbai"}`) are preserved for backward compatibility.
+    Only explicitly supplied fields are updated; omitted fields remain unchanged;
+    explicit `null` clears nullable fields. Mixing nested and legacy formats is rejected.
     """
     if isinstance(user_update.Address, UserAddressInput):
         nested = user_update.Address
@@ -278,44 +324,115 @@ async def update_address(
 # ✅ UPDATED: Split profile update into two endpoints
 # ===============================================================
 
-@router.patch("/profile/details", status_code=status.HTTP_200_OK)
+@router.patch(
+    "/profile/details",
+    status_code=status.HTTP_200_OK,
+    summary="Partially update user profile details",
+    responses={
+        400: {"description": "Empty update payload (no fields provided)"},
+        401: {"description": "Authentication credentials were missing, invalid, or revoked"},
+        409: {"description": "Email or phone number is already registered to another user"},
+        422: {"description": "Validation error (e.g. blank Name, null Name/email, invalid email)"},
+    },
+)
 async def update_profile_details(
-    user_update: UserUpdate,  # should contain only Name and Email
+    user_update: UserUpdate = Body(
+        ...,
+        openapi_examples={
+            "update_name": {
+                "summary": "Update only Name",
+                "value": {"Name": "New Name"},
+            },
+            "update_email": {
+                "summary": "Update only email",
+                "value": {"email": "new@example.com"},
+            },
+            "update_phone": {
+                "summary": "Update only Phone_Number",
+                "value": {"Phone_Number": "9876543210"},
+            },
+            "update_name_and_phone": {
+                "summary": "Update Name and Phone_Number together",
+                "value": {"Name": "New Name", "Phone_Number": "9876543210"},
+            },
+            "clear_phone": {
+                "summary": "Clear nullable Phone_Number",
+                "value": {"Phone_Number": None},
+            },
+        },
+    ),
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
     """
-    Updates Name and Email only.
+    Partially updates `Name`, `email`, and/or `Phone_Number` for the authenticated user.
+    Omitted fields retain their stored values; explicit `null` clears nullable `Phone_Number`.
+
+    Note: JWT tokens identify users by their email claim. If `email` is changed,
+    the existing token may no longer authenticate and the user must log in again
+    using the new email address.
     """
     update_data = user_update.model_dump(exclude_unset=True)
 
     if not update_data:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No fields provided to update."
+            detail="No fields provided to update.",
         )
 
-    # ✅ Email uniqueness check
-    if "email" in update_data and update_data["email"] != current_user.email:
-        existing_email_query = select(User).where(User.email == update_data["email"])
-        existing_user_with_email = (await db.execute(existing_email_query)).scalars().first()
-        if existing_user_with_email:
+    # ✅ Case-insensitive email uniqueness check excluding current user
+    if "email" in update_data:
+        new_email = update_data["email"]
+        existing_email_query = select(User.id).where(
+            func.lower(User.email) == new_email.lower(),
+            User.id != current_user.id,
+        )
+        existing_user_with_email = (
+            await db.execute(existing_email_query)
+        ).scalar_one_or_none()
+        if existing_user_with_email is not None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="This email is already in use."
+                detail="This email is already in use.",
             )
-        current_user.email = update_data["email"]
+        current_user.email = new_email
+
+    # ✅ Phone uniqueness check excluding current user (allows null to clear)
+    if "Phone_Number" in update_data:
+        new_phone = update_data["Phone_Number"]
+        if new_phone is not None:
+            existing_phone_query = select(User.id).where(
+                User.Phone_Number == new_phone,
+                User.id != current_user.id,
+            )
+            existing_user_with_phone = (
+                await db.execute(existing_phone_query)
+            ).scalar_one_or_none()
+            if existing_user_with_phone is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Phone number already registered",
+                )
+        current_user.Phone_Number = new_phone
 
     if "Name" in update_data:
         current_user.Name = update_data["Name"]
 
-    await db.commit()
-    await db.refresh(current_user)
+    try:
+        await db.commit()
+        await db.refresh(current_user)
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email or phone number is already in use.",
+        ) from exc
 
     return {
         "message": "Profile details updated successfully",
         "Name": current_user.Name,
         "email": current_user.email,
+        "Phone_Number": current_user.Phone_Number,
     }
 
 

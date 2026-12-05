@@ -92,6 +92,40 @@ class TestUserSchemas:
         update = UserUpdateAdmin(is_admin=True)
         assert update.is_admin is True
 
+    def test_user_update_partial_fields_and_validation(self):
+        """Test UserUpdate allows single-field partial updates and rejects blank/null Name/email."""
+        from src.schemas.user import UserUpdate
+
+        only_name = UserUpdate(Name="  Alice  ")
+        assert only_name.model_dump(exclude_unset=True) == {"Name": "Alice"}
+
+        only_email = UserUpdate(email="new@example.com")
+        assert only_email.model_dump(exclude_unset=True) == {"email": "new@example.com"}
+
+        only_phone = UserUpdate(Phone_Number="9876543210")
+        assert only_phone.model_dump(exclude_unset=True) == {"Phone_Number": "9876543210"}
+
+        clear_phone = UserUpdate(Phone_Number=None)
+        assert clear_phone.model_dump(exclude_unset=True) == {"Phone_Number": None}
+
+        with pytest.raises(ValidationError):
+            UserUpdate(Name=None)
+        with pytest.raises(ValidationError):
+            UserUpdate(Name="   ")
+        with pytest.raises(ValidationError):
+            UserUpdate(email=None)
+        with pytest.raises(ValidationError):
+            UserUpdate(email="bad-email")
+
+    def test_user_update_password_requires_both_fields(self):
+        """Test UserUpdatePassword continues to require old_password and new_password."""
+        from src.schemas.user import UserUpdatePassword
+
+        with pytest.raises(ValidationError):
+            UserUpdatePassword(new_password="NewPassword123")
+        with pytest.raises(ValidationError):
+            UserUpdatePassword(old_password="OldPassword123")
+
 
 class TestItemSchemas:
     """Tests for Item-related Pydantic schemas."""
