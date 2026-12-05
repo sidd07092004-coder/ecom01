@@ -104,10 +104,10 @@ docker rm -f jugnu-concurrency-test-pg
 
 #### Admin Category CRUD & Image Endpoints (`Authorization: Bearer <admin-token>`)
 
-- `POST /admin/categories`: Create category (`201`; auto-generates slug when omitted; `409` on duplicate name/slug).
+- `POST /admin/categories`: Create category (`201`; auto-generates unique slug with `-2`/`-3` suffix when omitted; `409` on duplicate name or duplicate explicit slug).
 - `GET /admin/categories`: List all categories with `product_count` and `primary_image_url`.
 - `GET /admin/categories/{category_id}`: Get category details including `images` and `product_count` (`404` if missing).
-- `PATCH /admin/categories/{category_id}`: Partial update (`name`/`slug`); renaming transactionally updates `items.category` on all linked products while keeping their `category_id` intact (`409` on conflict, `404` if missing).
+- `PATCH /admin/categories/{category_id}`: Partial update (`name`/`slug`); updating `name` without `slug` automatically regenerates a unique slug from the new name, explicit `slug` takes precedence or updates slug alone, and renaming transactionally updates `items.category` on all linked products while keeping their `category_id` intact (`400` on empty/null, `409` on conflict, `404` if missing).
 - `DELETE /admin/categories/{category_id}`: Returns `409` if products remain linked; otherwise deletes the category, its `category_images` rows, and its physical files (`204`).
 - `POST /admin/products/{product_id}/images` | `GET` | `PUT /{image_id}` | `DELETE /{image_id}`
 - `POST /admin/categories/{category_id}/images` | `GET` | `PUT /{image_id}` | `DELETE /{image_id}`

@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,7 +32,11 @@ from ..services.attribute_service import (
     build_item_admin_response,
     product_attribute_load_options,
 )
-from ..services.category_service import slugify_category_name
+from ..services.category_service import (
+    category_name_exists,
+    resolve_category_slug_for_create,
+    resolve_category_slug_for_update,
+)
 from ..services.image_crud import (
     delete_image_record,
     list_image_records,
@@ -228,50 +232,70 @@ def _build_admin_category_response(
     "/categories",
     response_model=AdminCategoryResponse,
     status_code=status.HTTP_201_CREATED,
+    summary="Create a product category with optional custom or automatic slug",
+    responses={
+        401: {"description": "Authentication credentials were missing, invalid, or revoked"},
+        403: {"description": "Admin privileges required"},
+        409: {"description": "Category name or explicitly supplied slug already exists"},
+        422: {"description": "Validation error (e.g. empty name or non-alphanumeric slug)"},
+    },
 )
 async def create_admin_category(
-    payload: CategoryCreate,
+    payload: CategoryCreate = Body(
+        ...,
+        openapi_examples={
+            "auto_slug": {
+                "summary": "Create category with automatic slug",
+                "value": {"name": "Home Decor"},
+            },
+            "custom_slug": {
+                "summary": "Create category with custom slug",
+                "value": {"name": "Home Decor", "slug": "my-custom-category"},
+            },
+        },
+    ),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_admin_user),
 ):
     """
-    Create a new product category with case-insensitive name uniqueness and unique slug.
+    Create a new product category with case-insensitive name uniqueness.
+    - When `slug` is omitted, automatically generates a unique URL-safe slug from `name` (appending `-2`, `-3`, ... on collisions).
+    - When `slug` is explicitly provided, normalizes it and returns HTTP 409 if already in use.
     """
-    final_slug = payload.slug or slugify_category_name(payload.name)
+    for attempt in range(3):
+        if await category_name_exists(db, payload.name):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Category '{payload.name}' already exists.",
+            )
 
-    existing_name = (
-        await db.execute(
-            select(Category.id).where(func.lower(Category.name) == payload.name.lower())
-        )
-    ).scalar_one_or_none()
-    if existing_name is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Category '{payload.name}' already exists.",
-        )
-
-    existing_slug = (
-        await db.execute(select(Category.id).where(Category.slug == final_slug))
-    ).scalar_one_or_none()
-    if existing_slug is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Category slug '{final_slug}' is already in use.",
+        final_slug, is_manual_slug = await resolve_category_slug_for_create(
+            db,
+            name=payload.name,
+            custom_slug=payload.slug,
         )
 
-    category = Category(name=payload.name, slug=final_slug)
-    try:
-        db.add(category)
-        await db.commit()
-        await db.refresh(category, attribute_names=["id", "images", "created_at", "updated_at"])
-    except IntegrityError as exc:
-        await db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Category name or slug already exists.",
-        ) from exc
-
-    return _build_admin_category_response(category, product_count=0)
+        category = Category(name=payload.name, slug=final_slug)
+        try:
+            db.add(category)
+            await db.commit()
+            await db.refresh(
+                category,
+                attribute_names=["id", "images", "created_at", "updated_at"],
+            )
+            return _build_admin_category_response(category, product_count=0)
+        except IntegrityError as exc:
+            await db.rollback()
+            if await category_name_exists(db, payload.name):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Category '{payload.name}' already exists.",
+                ) from exc
+            if is_manual_slug or attempt == 2:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Category name or slug already exists.",
+                ) from exc
 
 
 @router.get("/categories", response_model=List[AdminCategoryResponse])
@@ -347,16 +371,49 @@ async def get_admin_category(
     )
 
 
-@router.patch("/categories/{category_id}", response_model=AdminCategoryResponse)
+@router.patch(
+    "/categories/{category_id}",
+    response_model=AdminCategoryResponse,
+    summary="Update category name and/or slug with automatic slug regeneration",
+    responses={
+        400: {"description": "Empty update payload or explicit null name/slug"},
+        401: {"description": "Authentication credentials were missing, invalid, or revoked"},
+        403: {"description": "Admin privileges required"},
+        404: {"description": "Category not found"},
+        409: {"description": "Duplicate category name or explicitly supplied slug"},
+        422: {"description": "Validation error (e.g. empty name or non-alphanumeric slug)"},
+    },
+)
 async def update_admin_category(
     category_id: int,
-    payload: CategoryUpdate,
+    payload: CategoryUpdate = Body(
+        ...,
+        openapi_examples={
+            "update_name_auto_slug": {
+                "summary": "Update category name with automatic slug regeneration",
+                "value": {"name": "Indian Wall Decor"},
+            },
+            "update_name_custom_slug": {
+                "summary": "Update category with custom slug",
+                "value": {"name": "Indian Wall Decor", "slug": "wall-art-special"},
+            },
+            "update_slug_only": {
+                "summary": "Update only slug without changing name",
+                "value": {"slug": "premium-wall-art"},
+            },
+        },
+    ),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_admin_user),
 ):
     """
-    Update a category name and/or slug, transactionally synchronizing all linked products'
-    legacy category strings while preserving their category_id link.
+    Partially update a category name and/or slug:
+    - Updating `name` without `slug` automatically regenerates a unique slug from the new name.
+    - Providing both `name` and `slug` uses the normalized explicit `slug`.
+    - Providing only `slug` updates the slug while preserving the existing category name.
+    - Explicit `null` for `name` or `slug` is rejected with HTTP 400.
+    Renaming transactionally synchronizes all linked products' legacy `category` strings
+    while preserving their `category_id` link.
     """
     category = (
         await db.execute(
@@ -389,58 +446,73 @@ async def update_admin_category(
             detail="Category slug must not be null.",
         )
 
-    if "name" in update_data:
-        new_name = update_data["name"]
-        conflict_name = (
-            await db.execute(
-                select(Category.id).where(
-                    func.lower(Category.name) == new_name.lower(),
-                    Category.id != category_id,
+    name_updated = "name" in update_data
+    slug_supplied = "slug" in update_data
+    new_name = update_data.get("name")
+    supplied_slug = update_data.get("slug")
+
+    for attempt in range(3):
+        if attempt > 0:
+            category = (
+                await db.execute(
+                    select(Category)
+                    .options(selectinload(Category.images))
+                    .where(Category.id == category_id)
                 )
-            )
-        ).scalar_one_or_none()
-        if conflict_name is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Category '{new_name}' already exists.",
-            )
-
-    if "slug" in update_data:
-        new_slug = update_data["slug"]
-        conflict_slug = (
-            await db.execute(
-                select(Category.id).where(
-                    Category.slug == new_slug,
-                    Category.id != category_id,
+            ).scalars().first()
+            if category is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Category not found",
                 )
-            )
-        ).scalar_one_or_none()
-        if conflict_slug is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Category slug '{new_slug}' is already in use.",
-            )
 
-    try:
-        if "name" in update_data:
-            category.name = update_data["name"]
-            await db.execute(
-                update(Item)
-                .where(Item.category_id == category_id)
-                .values(category=update_data["name"])
-            )
-        if "slug" in update_data:
-            category.slug = update_data["slug"]
+        if name_updated and new_name is not None:
+            if await category_name_exists(db, new_name, exclude_category_id=category_id):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Category '{new_name}' already exists.",
+                )
 
-        category.updated_at = datetime.now(timezone.utc)
-        await db.commit()
-        await db.refresh(category, attribute_names=["images", "updated_at"])
-    except IntegrityError as exc:
-        await db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Category name or slug already exists.",
-        ) from exc
+        resolved_slug, is_manual_slug = await resolve_category_slug_for_update(
+            db,
+            category_id=category_id,
+            name_updated=name_updated,
+            new_name=new_name,
+            slug_supplied=slug_supplied,
+            supplied_slug=supplied_slug,
+        )
+
+        try:
+            if name_updated and new_name is not None:
+                category.name = new_name
+                await db.execute(
+                    update(Item)
+                    .where(Item.category_id == category_id)
+                    .values(category=new_name)
+                )
+            if resolved_slug is not None:
+                category.slug = resolved_slug
+
+            category.updated_at = datetime.now(timezone.utc)
+            await db.commit()
+            await db.refresh(category, attribute_names=["images", "updated_at"])
+            break
+        except IntegrityError as exc:
+            await db.rollback()
+            if (
+                name_updated
+                and new_name is not None
+                and await category_name_exists(db, new_name, exclude_category_id=category_id)
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Category '{new_name}' already exists.",
+                ) from exc
+            if is_manual_slug or attempt == 2:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Category name or slug already exists.",
+                ) from exc
 
     product_count = int(
         (

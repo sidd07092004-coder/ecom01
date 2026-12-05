@@ -12,6 +12,13 @@ from src.auth.jwt_handler import create_access_token
 from src.database import Base, get_db
 from src.main import app
 from src.models import CartItem, Category, Item, Order, OrderItem, User
+from src.services.category_service import (
+    _find_unique_slug,
+    generate_unique_category_slug,
+    is_category_slug_taken,
+    normalize_slug,
+    slugify_category_name,
+)
 
 
 def _make_png_bytes() -> bytes:
@@ -406,3 +413,453 @@ async def test_category_rename_syncs_products_delete_blocks_when_linked_and_prod
             ("Dupatta", None, None),
             ("Clay Mug", "Ceramics", cat_b["id"]),
         ]
+
+
+@pytest.mark.asyncio
+async def test_slug_generation_and_uniqueness_helpers(category_crud_env):
+    session_factory, _ = category_crud_env
+
+    assert normalize_slug("  Home Decor  ") == "home-decor"
+    assert normalize_slug("---Indian & Wall_Decor!!---") == "indian-wall-decor"
+    assert normalize_slug("  UPPER   Case 123  ") == "upper-case-123"
+    assert normalize_slug("   !!!   ") == ""
+
+    assert slugify_category_name("Brass Lamps & Diyas!") == "brass-lamps-diyas"
+    assert slugify_category_name("---Leading & Trailing---") == "leading-trailing"
+    assert slugify_category_name("") == "category"
+    assert slugify_category_name("@@@ ### !!!") == "category"
+
+    async with session_factory() as db:
+        cat_one = Category(name="Home Decor", slug="home-decor")
+        cat_two = Category(name="Home Decor Two", slug="home-decor-2")
+        cat_default = Category(name="Symbols", slug="category")
+        db.add_all([cat_one, cat_two, cat_default])
+        await db.commit()
+        await db.refresh(cat_one)
+        await db.refresh(cat_two)
+        await db.refresh(cat_default)
+
+        assert await is_category_slug_taken(db, "home-decor") is True
+        assert await is_category_slug_taken(db, "HOME-DECOR") is True
+        assert await is_category_slug_taken(db, "home-decor", exclude_category_id=cat_one.id) is False
+        assert await is_category_slug_taken(db, "brand-new") is False
+
+        assert await _find_unique_slug(db, "home-decor") == "home-decor-3"
+        assert (
+            await _find_unique_slug(db, "home-decor", exclude_category_id=cat_one.id)
+            == "home-decor"
+        )
+        assert await generate_unique_category_slug(db, "  Home   Decor! ") == "home-decor-3"
+        assert (
+            await generate_unique_category_slug(
+                db,
+                "Home & Decor",
+                exclude_category_id=cat_one.id,
+            )
+            == "home-decor"
+        )
+        assert await generate_unique_category_slug(db, "!!!") == "category-2"
+
+
+@pytest.mark.asyncio
+async def test_category_create_manual_and_auto_slug_rules(category_crud_env):
+    session_factory, _ = category_crud_env
+    actors = await _seed_users(session_factory)
+    admin_headers = actors["admin_headers"]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        # Custom explicit slug preserved and normalized
+        custom = await client.post(
+            "/admin/categories",
+            json={"name": "Home Decor", "slug": "my-custom-category"},
+            headers=admin_headers,
+        )
+        assert custom.status_code == 201
+        assert custom.json()["slug"] == "my-custom-category"
+
+        # Uppercase, spaces, and punctuation in custom slug are normalized
+        normalized = await client.post(
+            "/admin/categories",
+            json={"name": "Artisan Textiles", "slug": "  MY Custom__Slug!  "},
+            headers=admin_headers,
+        )
+        assert normalized.status_code == 201
+        assert normalized.json()["slug"] == "my-custom-slug"
+
+        # Auto-generated slug when omitted
+        auto_one = await client.post(
+            "/admin/categories",
+            json={"name": "Brass Lamps"},
+            headers=admin_headers,
+        )
+        assert auto_one.status_code == 201
+        assert auto_one.json()["slug"] == "brass-lamps"
+
+        # Automatic collision resolution adds numbered suffixes (-2, -3, ...)
+        # Note: name is distinct while base slug ("brass-lamps") matches existing slug
+        auto_two = await client.post(
+            "/admin/categories",
+            json={"name": "Brass   Lamps!"},
+            headers=admin_headers,
+        )
+        assert auto_two.status_code == 201
+        assert auto_two.json()["slug"] == "brass-lamps-2"
+
+        auto_three = await client.post(
+            "/admin/categories",
+            json={"name": "Brass & Lamps?"},
+            headers=admin_headers,
+        )
+        assert auto_three.status_code == 201
+        assert auto_three.json()["slug"] == "brass-lamps-3"
+
+        # Explicitly supplied duplicate slug returns HTTP 409 (after normalization)
+        dup_explicit = await client.post(
+            "/admin/categories",
+            json={"name": "Different Category", "slug": "  MY-CUSTOM-CATEGORY  "},
+            headers=admin_headers,
+        )
+        assert dup_explicit.status_code == 409
+
+        # Case-insensitive duplicate name continues to return HTTP 409 even with unique custom slug
+        dup_name = await client.post(
+            "/admin/categories",
+            json={"name": "home decor", "slug": "completely-different-slug"},
+            headers=admin_headers,
+        )
+        assert dup_name.status_code == 409
+
+        # Empty / whitespace / non-alphanumeric explicitly supplied slugs are rejected
+        for invalid_slug in ("", "   ", "---", "!!!"):
+            bad = await client.post(
+                "/admin/categories",
+                json={"name": f"Valid Name {invalid_slug!r}", "slug": invalid_slug},
+                headers=admin_headers,
+            )
+            assert bad.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_category_update_two_mode_slug_regeneration_and_validation(category_crud_env):
+    session_factory, _ = category_crud_env
+    actors = await _seed_users(session_factory)
+    admin_headers = actors["admin_headers"]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        primary = (
+            await client.post(
+                "/admin/categories",
+                json={"name": "Old Decor"},
+                headers=admin_headers,
+            )
+        ).json()
+        other = (
+            await client.post(
+                "/admin/categories",
+                json={"name": "Other Category", "slug": "taken-slug"},
+                headers=admin_headers,
+            )
+        ).json()
+        taken_base = (
+            await client.post(
+                "/admin/categories",
+                json={"name": "Reserved Target", "slug": "indian-sculptures"},
+                headers=admin_headers,
+            )
+        ).json()
+        assert taken_base["slug"] == "indian-sculptures"
+
+        # Link a product to primary category to confirm product sync continues working
+        linked_prod = await client.post(
+            "/items/",
+            json={
+                "name": "Terracotta Wall Plate",
+                "description": "Hand-painted plate",
+                "price": 150.0,
+                "stock": 6,
+                "category_id": primary["id"],
+            },
+            headers=admin_headers,
+        )
+        assert linked_prod.status_code == 201
+        prod_id = linked_prod.json()["id"]
+
+        # 1. Update name only -> automatically regenerates slug and syncs linked products
+        r_name_only = await client.patch(
+            f"/admin/categories/{primary['id']}",
+            json={"name": "Indian Wall Decor"},
+            headers=admin_headers,
+        )
+        assert r_name_only.status_code == 200
+        assert r_name_only.json()["name"] == "Indian Wall Decor"
+        assert r_name_only.json()["slug"] == "indian-wall-decor"
+
+        prod_after_rename = (await client.get(f"/items/{prod_id}")).json()
+        assert prod_after_rename["category"] == "Indian Wall Decor"
+        assert prod_after_rename["category_id"] == primary["id"]
+        pub_prod = (await client.get(f"/public/products/{prod_id}")).json()
+        assert pub_prod["category_details"]["slug"] == "indian-wall-decor"
+
+        # 2. Update name when generated slug matches THIS category's own slug -> keeps slug without -2
+        r_same_base = await client.patch(
+            f"/admin/categories/{primary['id']}",
+            json={"name": "Indian & Wall Decor!"},
+            headers=admin_headers,
+        )
+        assert r_same_base.status_code == 200
+        assert r_same_base.json()["slug"] == "indian-wall-decor"
+
+        # 3. Update name AND explicit custom slug -> explicit slug takes precedence & is normalized
+        r_name_and_custom = await client.patch(
+            f"/admin/categories/{primary['id']}",
+            json={"name": "Heritage Wall Art", "slug": "  Wall Art Special!  "},
+            headers=admin_headers,
+        )
+        assert r_name_and_custom.status_code == 200
+        assert r_name_and_custom.json()["name"] == "Heritage Wall Art"
+        assert r_name_and_custom.json()["slug"] == "wall-art-special"
+        assert (await client.get(f"/items/{prod_id}")).json()["category"] == "Heritage Wall Art"
+
+        # 4. Update only slug -> keeps existing category name untouched
+        r_slug_only = await client.patch(
+            f"/admin/categories/{primary['id']}",
+            json={"slug": "premium-wall-art"},
+            headers=admin_headers,
+        )
+        assert r_slug_only.status_code == 200
+        assert r_slug_only.json()["name"] == "Heritage Wall Art"
+        assert r_slug_only.json()["slug"] == "premium-wall-art"
+        assert (await client.get(f"/items/{prod_id}")).json()["category"] == "Heritage Wall Art"
+
+        # 5. Update with category's own current slug -> succeeds without false 409 conflict
+        r_self_slug = await client.patch(
+            f"/admin/categories/{primary['id']}",
+            json={"slug": "premium-wall-art"},
+            headers=admin_headers,
+        )
+        assert r_self_slug.status_code == 200
+        assert r_self_slug.json()["slug"] == "premium-wall-art"
+
+        # 6. Update name only when generated slug is already taken by another category -> auto suffix -2
+        r_name_collision = await client.patch(
+            f"/admin/categories/{other['id']}",
+            json={"name": "Indian Sculptures"},
+            headers=admin_headers,
+        )
+        assert r_name_collision.status_code == 200
+        assert r_name_collision.json()["name"] == "Indian Sculptures"
+        assert r_name_collision.json()["slug"] == "indian-sculptures-2"
+
+        # 7. Reject duplicate custom slug on update -> HTTP 409
+        r_dup_slug = await client.patch(
+            f"/admin/categories/{primary['id']}",
+            json={"slug": "indian-sculptures-2"},
+            headers=admin_headers,
+        )
+        assert r_dup_slug.status_code == 409
+
+        # 8. Reject empty update payload -> HTTP 400
+        r_empty = await client.patch(
+            f"/admin/categories/{primary['id']}",
+            json={},
+            headers=admin_headers,
+        )
+        assert r_empty.status_code == 400
+
+        # 9. Reject explicit null name -> meaningful error, preserving stored values
+        r_null_name = await client.patch(
+            f"/admin/categories/{primary['id']}",
+            json={"name": None},
+            headers=admin_headers,
+        )
+        assert r_null_name.status_code == 400
+        assert "null" in r_null_name.json()["detail"].lower()
+
+        # 10. Reject explicit null slug (even alongside name!) -> must NOT treat null slug as omitted
+        r_null_slug_only = await client.patch(
+            f"/admin/categories/{primary['id']}",
+            json={"slug": None},
+            headers=admin_headers,
+        )
+        assert r_null_slug_only.status_code == 400
+        assert "null" in r_null_slug_only.json()["detail"].lower()
+
+        r_name_with_null_slug = await client.patch(
+            f"/admin/categories/{primary['id']}",
+            json={"name": "Should Not Apply", "slug": None},
+            headers=admin_headers,
+        )
+        assert r_name_with_null_slug.status_code == 400
+        assert "null" in r_name_with_null_slug.json()["detail"].lower()
+
+        # 11. Reject invalid blank/non-alphanumeric name or slug on update -> 422
+        assert (
+            await client.patch(
+                f"/admin/categories/{primary['id']}",
+                json={"name": "   "},
+                headers=admin_headers,
+            )
+        ).status_code == 422
+        assert (
+            await client.patch(
+                f"/admin/categories/{primary['id']}",
+                json={"slug": "   "},
+                headers=admin_headers,
+            )
+        ).status_code == 422
+
+        # Confirm failed requests preserved stored category values
+        final_cat = (
+            await client.get(f"/admin/categories/{primary['id']}", headers=admin_headers)
+        ).json()
+        assert final_cat["name"] == "Heritage Wall Art"
+        assert final_cat["slug"] == "premium-wall-art"
+
+
+def test_category_openapi_schema_slug_optional_and_examples():
+    schema = app.openapi()
+    components = schema["components"]["schemas"]
+
+    create_schema = components["CategoryCreate"]
+    assert create_schema.get("required") == ["name"]
+    assert "slug" not in create_schema.get("required", [])
+    assert "optional" in create_schema["properties"]["slug"]["description"].lower()
+    assert create_schema.get("example") == {"name": "Home Decor"}
+
+    update_schema = components["CategoryUpdate"]
+    assert update_schema.get("required", []) == []
+
+    post_examples = schema["paths"]["/admin/categories"]["post"]["requestBody"]["content"][
+        "application/json"
+    ]["examples"]
+    assert post_examples["auto_slug"]["value"] == {"name": "Home Decor"}
+    assert post_examples["custom_slug"]["value"] == {
+        "name": "Home Decor",
+        "slug": "my-custom-category",
+    }
+
+    patch_examples = schema["paths"]["/admin/categories/{category_id}"]["patch"]["requestBody"][
+        "content"
+    ]["application/json"]["examples"]
+    assert patch_examples["update_name_auto_slug"]["value"] == {"name": "Indian Wall Decor"}
+    assert patch_examples["update_name_custom_slug"]["value"] == {
+        "name": "Indian Wall Decor",
+        "slug": "wall-art-special",
+    }
+    assert patch_examples["update_slug_only"]["value"] == {"slug": "premium-wall-art"}
+
+
+@pytest.mark.asyncio
+async def test_category_integrity_error_rollback_and_auto_slug_retry(
+    category_crud_env,
+    monkeypatch,
+):
+    from src.routers import admin as admin_router
+    from src.services import category_service
+
+    session_factory, _ = category_crud_env
+    actors = await _seed_users(session_factory)
+    admin_headers = actors["admin_headers"]
+
+    async with session_factory() as db:
+        existing = Category(name="Existing Taken", slug="race-slug")
+        editable = Category(name="Initial Cat", slug="initial-cat")
+        db.add_all([existing, editable])
+        await db.commit()
+        await db.refresh(editable)
+        editable_id = editable.id
+
+        prod = Item(
+            name="Race Craft",
+            description="Craft item",
+            price=200.0,
+            stock=3,
+            category="Initial Cat",
+            category_id=editable_id,
+        )
+        db.add(prod)
+        await db.commit()
+        await db.refresh(prod)
+        prod_id = prod.id
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        # 1. Auto-slug IntegrityError race rolls back cleanly and retries to "-2"
+        create_calls = {"count": 0}
+        real_resolve_create = category_service.resolve_category_slug_for_create
+
+        async def flaky_create(db_arg, *, name, custom_slug):
+            create_calls["count"] += 1
+            if create_calls["count"] == 1 and custom_slug is None:
+                return "race-slug", False
+            return await real_resolve_create(db_arg, name=name, custom_slug=custom_slug)
+
+        monkeypatch.setattr(admin_router, "resolve_category_slug_for_create", flaky_create)
+        auto_race_resp = await client.post(
+            "/admin/categories",
+            json={"name": "Race Slug"},
+            headers=admin_headers,
+        )
+        assert auto_race_resp.status_code == 201
+        assert auto_race_resp.json()["slug"] == "race-slug-2"
+        assert create_calls["count"] == 2
+
+        # 2. Manual slug IntegrityError race does NOT auto-rename; rolls back and returns 409
+        async def bypass_precheck_manual(db_arg, *, name, custom_slug):
+            return custom_slug, True
+
+        monkeypatch.setattr(admin_router, "resolve_category_slug_for_create", bypass_precheck_manual)
+        manual_race_resp = await client.post(
+            "/admin/categories",
+            json={"name": "Manual Race Cat", "slug": "race-slug"},
+            headers=admin_headers,
+        )
+        assert manual_race_resp.status_code == 409
+
+        # 3. Update name-only IntegrityError race rolls back item+category transaction and retries to "-2"
+        update_calls = {"count": 0}
+        real_resolve_update = category_service.resolve_category_slug_for_update
+
+        async def flaky_update(
+            db_arg,
+            *,
+            category_id,
+            name_updated,
+            new_name,
+            slug_supplied,
+            supplied_slug,
+        ):
+            update_calls["count"] += 1
+            if update_calls["count"] == 1 and not slug_supplied:
+                return "race-slug", False
+            return await real_resolve_update(
+                db_arg,
+                category_id=category_id,
+                name_updated=name_updated,
+                new_name=new_name,
+                slug_supplied=slug_supplied,
+                supplied_slug=supplied_slug,
+            )
+
+        monkeypatch.setattr(admin_router, "resolve_category_slug_for_update", flaky_update)
+        upd_race_resp = await client.patch(
+            f"/admin/categories/{editable_id}",
+            json={"name": "Race Slug!"},
+            headers=admin_headers,
+        )
+        assert upd_race_resp.status_code == 200
+        assert upd_race_resp.json()["name"] == "Race Slug!"
+        assert upd_race_resp.json()["slug"] == "race-slug-3"
+        assert update_calls["count"] == 2
+
+        item_after = (await client.get(f"/items/{prod_id}")).json()
+        assert item_after["category"] == "Race Slug!"
+        assert item_after["category_id"] == editable_id

@@ -1,12 +1,12 @@
 """Pydantic schemas for category, product image, category image, and public endpoints."""
 
-import re
 from datetime import datetime
 from typing import List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .attribute import PublicProductAttributeResponse
+from ..services.category_service import normalize_slug
 
 
 class PublicImageResponse(BaseModel):
@@ -42,11 +42,37 @@ class CategoryImageResponse(PublicImageResponse):
     model_config = ConfigDict(from_attributes=True)
 
 
+def _validate_and_normalize_optional_slug(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    trimmed = value.strip()
+    if not trimmed:
+        raise ValueError("Category slug must not be empty when provided.")
+    normalized = normalize_slug(trimmed)
+    if not normalized:
+        raise ValueError("Category slug must contain alphanumeric characters.")
+    return normalized
+
+
 class CategoryCreate(BaseModel):
     """Admin payload for creating a product category."""
 
-    name: str
-    slug: Optional[str] = None
+    name: str = Field(
+        ...,
+        description="Category display name (trimmed; unique case-insensitively)",
+        examples=["Home Decor"],
+    )
+    slug: Optional[str] = Field(
+        default=None,
+        description="Optional URL-safe slug. Omit to automatically generate a unique slug from name.",
+        examples=["my-custom-category"],
+    )
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {"name": "Home Decor"}
+        }
+    )
 
     @field_validator("name")
     @classmethod
@@ -59,22 +85,31 @@ class CategoryCreate(BaseModel):
     @field_validator("slug")
     @classmethod
     def _validate_slug(cls, value: Optional[str]) -> Optional[str]:
-        if value is None:
-            return None
-        trimmed = value.strip()
-        if not trimmed:
-            raise ValueError("Category slug must not be empty when provided.")
-        normalized = re.sub(r"[^a-z0-9]+", "-", trimmed.lower()).strip("-")
-        if not normalized:
-            raise ValueError("Category slug must contain alphanumeric characters.")
-        return normalized
+        return _validate_and_normalize_optional_slug(value)
 
 
 class CategoryUpdate(BaseModel):
-    """Admin payload for partially updating an existing category."""
+    """
+    Admin payload for partially updating an existing category.
+    Updating name without slug automatically regenerates the slug from the new name.
+    """
 
-    name: Optional[str] = None
-    slug: Optional[str] = None
+    name: Optional[str] = Field(
+        default=None,
+        description="Updated category name. Automatically regenerates slug unless slug is also provided.",
+        examples=["Indian Wall Decor"],
+    )
+    slug: Optional[str] = Field(
+        default=None,
+        description="Optional explicit URL-safe slug (normalized). Overrides auto-generation or updates slug alone.",
+        examples=["wall-art-special"],
+    )
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {"name": "Indian Wall Decor"}
+        }
+    )
 
     @field_validator("name")
     @classmethod
@@ -89,15 +124,7 @@ class CategoryUpdate(BaseModel):
     @field_validator("slug")
     @classmethod
     def _validate_slug(cls, value: Optional[str]) -> Optional[str]:
-        if value is None:
-            return None
-        trimmed = value.strip()
-        if not trimmed:
-            raise ValueError("Category slug must not be empty when provided.")
-        normalized = re.sub(r"[^a-z0-9]+", "-", trimmed.lower()).strip("-")
-        if not normalized:
-            raise ValueError("Category slug must contain alphanumeric characters.")
-        return normalized
+        return _validate_and_normalize_optional_slug(value)
 
 
 class AdminCategoryResponse(BaseModel):
