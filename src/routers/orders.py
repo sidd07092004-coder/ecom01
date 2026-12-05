@@ -111,6 +111,7 @@ async def place_order(
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, delete, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload , joinedload
 from typing import List, Dict
 from ..database import get_db
@@ -120,6 +121,7 @@ from ..models.cart import CartItem
 from ..models.user import User
 from ..schemas.order import OrderInDB
 from ..dependencies import get_current_user
+from ..services.locking import lock_user_for_update
 
 router = APIRouter(prefix="/orders", tags=["Orders"])
 
@@ -129,85 +131,111 @@ async def place_order(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Creates a new order from the user's current cart, enforcing aggregate stock
-    across attribute variants and copying selected_attributes snapshots onto OrderItem rows.
+    Creates a new order from the user's current cart atomically.
+    Acquires a per-user FOR UPDATE lock before reading cart items and locks affected
+    Item rows in ascending Item ID order using FOR UPDATE before validating stock.
     """
-    cart_items_query = (
-        select(CartItem)
-        .where(CartItem.user_id == current_user.id)
-        .order_by(CartItem.id.asc())
-    )
-    result = await db.execute(cart_items_query)
-    cart_items = [
-        item for item in result.scalars().all() if item.item_id is not None
-    ]
+    try:
+        await lock_user_for_update(db, current_user.id)
 
-    if not cart_items:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cart is empty, cannot place an order",
+        # Fetch all items from the user's cart after acquiring user lock
+        cart_items_query = (
+            select(CartItem)
+            .where(CartItem.user_id == current_user.id)
+            .order_by(CartItem.id.asc())
         )
+        result = await db.execute(cart_items_query)
+        cart_items = [
+            item for item in result.scalars().all() if item.item_id is not None
+        ]
 
-    # Aggregate requested quantity per product across all cart lines
-    requested_qty_by_item: Dict[int, int] = {}
-    for cart_item in cart_items:
-        requested_qty_by_item[cart_item.item_id] = (
-            requested_qty_by_item.get(cart_item.item_id, 0) + cart_item.quantity
-        )
-
-    item_ids = list(requested_qty_by_item.keys())
-    items_query = select(Item).where(Item.id.in_(item_ids))
-    result = await db.execute(items_query)
-    db_items = result.scalars().all()
-    db_items_map = {item.id: item for item in db_items}
-
-    # Pre-order stock and existence check using aggregate quantities per product
-    for item_id, total_requested_qty in requested_qty_by_item.items():
-        db_item = db_items_map.get(item_id)
-        if not db_item:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Item with ID {item_id} not found",
-            )
-        if db_item.stock < total_requested_qty:
+        if not cart_items:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Insufficient stock for item '{db_item.name}'. Available: {db_item.stock}",
+                detail="Cart is empty, cannot place an order",
             )
 
-    total_price = 0.0
-    order_items_to_add = []
+        # Recalculate aggregate requested quantity per product across all cart lines
+        requested_qty_by_item: Dict[int, int] = {}
+        for cart_item in cart_items:
+            requested_qty_by_item[cart_item.item_id] = (
+                requested_qty_by_item.get(cart_item.item_id, 0) + cart_item.quantity
+            )
 
-    new_order = Order(user_id=current_user.id)
-    db.add(new_order)
-    await db.flush()
-
-    for cart_item in cart_items:
-        db_item = db_items_map[cart_item.item_id]
-        db_item.stock -= cart_item.quantity
-
-        item_total = db_item.price * cart_item.quantity
-        total_price += item_total
-
-        new_order_item = OrderItem(
-            order_id=new_order.id,
-            item_name=db_item.name,
-            item_id=cart_item.item_id,
-            quantity=cart_item.quantity,
-            price_at_time_of_purchase=db_item.price,
-            selected_attributes=[
-                dict(entry) for entry in (cart_item.selected_attributes or [])
-            ],
+        # Lock affected Item rows in ascending Item.id order to avoid deadlocks
+        sorted_item_ids = sorted(requested_qty_by_item.keys())
+        items_query = (
+            select(Item)
+            .where(Item.id.in_(sorted_item_ids))
+            .order_by(Item.id.asc())
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
-        order_items_to_add.append(new_order_item)
+        result = await db.execute(items_query)
+        db_items = result.scalars().all()
+        db_items_map = {item.id: item for item in db_items}
 
-    db.add_all(order_items_to_add)
-    new_order.total_price = total_price
+        # Validate existence and sufficient stock only after acquiring locks
+        for item_id in sorted_item_ids:
+            db_item = db_items_map.get(item_id)
+            if not db_item:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Item with ID {item_id} not found",
+                )
+            if db_item.stock < requested_qty_by_item[item_id]:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Insufficient stock for item '{db_item.name}'. Available: {db_item.stock}",
+                )
 
-    delete_cart_query = delete(CartItem).where(CartItem.user_id == current_user.id)
-    await db.execute(delete_cart_query)
+        total_price = 0.0
+        order_items_to_add = []
 
-    await db.commit()
+        # Create the order, decrement stock, and create order items in the same transaction
+        new_order = Order(user_id=current_user.id)
+        db.add(new_order)
+        await db.flush()
+
+        for cart_item in cart_items:
+            db_item = db_items_map[cart_item.item_id]
+            db_item.stock -= cart_item.quantity
+
+            item_total = db_item.price * cart_item.quantity
+            total_price += item_total
+
+            new_order_item = OrderItem(
+                order_id=new_order.id,
+                item_name=db_item.name,
+                item_id=cart_item.item_id,
+                quantity=cart_item.quantity,
+                price_at_time_of_purchase=db_item.price,
+                selected_attributes=[
+                    dict(entry) for entry in (cart_item.selected_attributes or [])
+                ],
+            )
+            order_items_to_add.append(new_order_item)
+
+        db.add_all(order_items_to_add)
+        new_order.total_price = total_price
+
+        # Clear the user's cart only as part of the successful checkout transaction
+        delete_cart_query = delete(CartItem).where(CartItem.user_id == current_user.id)
+        await db.execute(delete_cart_query)
+
+        await db.commit()
+    except HTTPException:
+        await db.rollback()
+        raise
+    except SQLAlchemyError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to place order",
+        ) from exc
+    except Exception:
+        await db.rollback()
+        raise
 
     # Query the committed order with its items
     query = (
