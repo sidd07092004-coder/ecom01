@@ -718,6 +718,277 @@ async def test_public_and_admin_product_endpoints_and_no_n_plus_1(attr_test_env)
         assert query_count <= 7
 
 
+@pytest.mark.asyncio
+async def test_cart_and_order_integration_merge_stock_validation_and_historical_snapshot(attr_test_env):
+    session_factory, _ = attr_test_env
+    ctx = await _seed_actors_and_products(session_factory)
+    admin_headers = ctx["admin_headers"]
+    buyer_headers = ctx["buyer_headers"]
+    prod_candle = ctx["prod_candle"]  # stock = 5
+    prod_lamp = ctx["prod_lamp"]  # stock = 4
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        # Setup attributes & values
+        color = (await client.post("/admin/attributes", json={"attribute_name": "Color", "type": "DROPDOWN"}, headers=admin_headers)).json()
+        size = (await client.post("/admin/attributes", json={"attribute_name": "Size", "type": "DISPLAY_ONLY"}, headers=admin_headers)).json()
+        msg = (await client.post("/admin/attributes", json={"attribute_name": "Personalized Message", "type": "TEXTBOX"}, headers=admin_headers)).json()
+        lamp_finish = (await client.post("/admin/attributes", json={"attribute_name": "Finish", "type": "DROPDOWN"}, headers=admin_headers)).json()
+
+        red = (await client.post(f"/admin/attributes/{color['id']}/values", json={"value": "Red"}, headers=admin_headers)).json()
+        black = (await client.post(f"/admin/attributes/{color['id']}/values", json={"value": "Black"}, headers=admin_headers)).json()
+        blue_inactive = (await client.post(f"/admin/attributes/{color['id']}/values", json={"value": "Blue", "is_active": False}, headers=admin_headers)).json()
+        v12 = (await client.post(f"/admin/attributes/{size['id']}/values", json={"value": "12 Inches"}, headers=admin_headers)).json()
+        antique = (await client.post(f"/admin/attributes/{lamp_finish['id']}/values", json={"value": "Antique"}, headers=admin_headers)).json()
+
+        # Map attributes to prod_candle and prod_lamp
+        for pid, payload in (
+            (prod_candle.id, {"attribute_master_id": color["id"], "value_id": red["id"]}),
+            (prod_candle.id, {"attribute_master_id": color["id"], "value_id": black["id"]}),
+            (prod_candle.id, {"attribute_master_id": color["id"], "value_id": blue_inactive["id"]}),
+            (prod_candle.id, {"attribute_master_id": size["id"], "value_id": v12["id"]}),
+            (prod_candle.id, {"attribute_master_id": msg["id"], "value_id": None}),
+            (prod_lamp.id, {"attribute_master_id": lamp_finish["id"], "value_id": antique["id"]}),
+        ):
+            assert (await client.post(f"/admin/products/{pid}/attributes", json=payload, headers=admin_headers)).status_code == 201
+
+        # 1. Reject invalid customer selections
+        # DISPLAY_ONLY selection rejected
+        assert (
+            await client.post(
+                "/cart/",
+                json={
+                    "item_id": prod_candle.id,
+                    "quantity": 1,
+                    "selected_attributes": [{"attribute_id": size["id"], "value_id": v12["id"]}],
+                },
+                headers=buyer_headers,
+            )
+        ).status_code == 400
+
+        # Inactive value rejected
+        assert (
+            await client.post(
+                "/cart/",
+                json={
+                    "item_id": prod_candle.id,
+                    "quantity": 1,
+                    "selected_attributes": [{"attribute_id": color["id"], "value_id": blue_inactive["id"]}],
+                },
+                headers=buyer_headers,
+            )
+        ).status_code == 400
+
+        # Value mapped to DIFFERENT product rejected on candle
+        assert (
+            await client.post(
+                "/cart/",
+                json={
+                    "item_id": prod_candle.id,
+                    "quantity": 1,
+                    "selected_attributes": [{"attribute_id": lamp_finish["id"], "value_id": antique["id"]}],
+                },
+                headers=buyer_headers,
+            )
+        ).status_code == 400
+
+        # Blank TEXTBOX rejected
+        assert (
+            await client.post(
+                "/cart/",
+                json={
+                    "item_id": prod_candle.id,
+                    "quantity": 1,
+                    "selected_attributes": [{"attribute_id": msg["id"], "text_value": "   "}],
+                },
+                headers=buyer_headers,
+            )
+        ).status_code == 422
+
+        # Duplicate attribute_id in single payload rejected
+        assert (
+            await client.post(
+                "/cart/",
+                json={
+                    "item_id": prod_candle.id,
+                    "quantity": 1,
+                    "selected_attributes": [
+                        {"attribute_id": color["id"], "value_id": red["id"]},
+                        {"attribute_id": color["id"], "value_id": black["id"]},
+                    ],
+                },
+                headers=buyer_headers,
+            )
+        ).status_code == 400
+
+        # 2. Backward compatibility: add lamp without selected_attributes
+        lamp_cart = await client.post(
+            "/cart/",
+            json={"item_id": prod_lamp.id, "quantity": 1},
+            headers=buyer_headers,
+        )
+        assert lamp_cart.status_code == 201
+        assert lamp_cart.json()["selected_attributes"] == []
+
+        # 3. Add candle with DROPDOWN + TEXTBOX
+        c_line1 = await client.post(
+            "/cart/",
+            json={
+                "item_id": prod_candle.id,
+                "quantity": 1,
+                "selected_attributes": [
+                    {"attribute_id": color["id"], "value_id": black["id"]},
+                    {"attribute_id": msg["id"], "text_value": "Happy Birthday"},
+                ],
+            },
+            headers=buyer_headers,
+        )
+        assert c_line1.status_code == 201
+        assert c_line1.json()["selected_attributes"] == [
+            {
+                "attribute_id": color["id"],
+                "attribute_name": "Color",
+                "type": "DROPDOWN",
+                "value_id": black["id"],
+                "value": "Black",
+            },
+            {
+                "attribute_id": msg["id"],
+                "attribute_name": "Personalized Message",
+                "type": "TEXTBOX",
+                "text_value": "Happy Birthday",
+            },
+        ]
+
+        # 4. Same product + identical normalized selection (reversed order + whitespace) MERGES quantity
+        c_line1_merged = await client.post(
+            "/cart/",
+            json={
+                "item_id": prod_candle.id,
+                "quantity": 2,
+                "selected_attributes": [
+                    {"attribute_id": msg["id"], "text_value": "  Happy Birthday  "},
+                    {"attribute_id": color["id"], "value_id": black["id"]},
+                ],
+            },
+            headers=buyer_headers,
+        )
+        assert c_line1_merged.status_code == 201
+        assert c_line1_merged.json()["id"] == c_line1.json()["id"]
+        assert c_line1_merged.json()["quantity"] == 3
+
+        # 5. Same product + different attribute selection creates SEPARATE cart line
+        c_line2 = await client.post(
+            "/cart/",
+            json={
+                "item_id": prod_candle.id,
+                "quantity": 2,
+                "selected_attributes": [
+                    {"attribute_id": color["id"], "value_id": red["id"]},
+                ],
+            },
+            headers=buyer_headers,
+        )
+        assert c_line2.status_code == 201
+        assert c_line2.json()["id"] != c_line1.json()["id"]
+
+        # 6. Aggregate stock enforced across separate cart lines (candle stock=5, currently 3 + 2 = 5)
+        over_stock = await client.post(
+            "/cart/",
+            json={
+                "item_id": prod_candle.id,
+                "quantity": 1,
+                "selected_attributes": [
+                    {"attribute_id": color["id"], "value_id": red["id"]},
+                ],
+            },
+            headers=buyer_headers,
+        )
+        assert over_stock.status_code == 400
+        assert "Insufficient stock" in over_stock.json()["detail"]
+
+        # Line-specific PUT also enforces aggregate stock (3 + 3 = 6 > 5 rejected; 3 + 1 = 4 -> ok then restore)
+        assert (
+            await client.put(
+                f"/cart/items/{c_line2.json()['id']}",
+                json={"quantity": 3},
+                headers=buyer_headers,
+            )
+        ).status_code == 400
+
+        # Ensure customer TEXTBOX input was NOT inserted into attribute_master_values
+        async with session_factory() as db:
+            txt_values = (
+                await db.execute(
+                    select(AttributeMasterValue).where(
+                        AttributeMasterValue.attribute_master_id == msg["id"]
+                    )
+                )
+            ).scalars().all()
+            assert txt_values == []
+
+        # 7. Place order: snapshot copied to order_items, stock decremented by aggregate qty (5 - 5 = 0), cart cleared
+        order_resp = await client.post("/orders/", headers=buyer_headers)
+        assert order_resp.status_code == 201
+        order_body = order_resp.json()
+        assert order_body["total_price"] == 1200.0 + (500.0 * 5)
+        assert len(order_body["items"]) == 3
+
+        assert (await client.get("/cart/", headers=buyer_headers)).json() == []
+        admin_candle = next(
+            p for p in (await client.get("/items/admin_stock", headers=admin_headers)).json() if p["id"] == prod_candle.id
+        )
+        assert admin_candle["stock"] == 0
+
+        # 8. Mutate, deactivate, AND hard-delete master attributes/values -> historical order snapshot preserved!
+        assert (
+            await client.patch(
+                f"/admin/attributes/{color['id']}",
+                json={"attribute_name": "Shade", "is_active": False},
+                headers=admin_headers,
+            )
+        ).status_code == 200
+        assert (
+            await client.patch(
+                f"/admin/attribute-values/{black['id']}",
+                json={"value": "Charcoal", "is_active": False},
+                headers=admin_headers,
+            )
+        ).status_code == 200
+        assert (await client.delete(f"/admin/attributes/{msg['id']}", headers=admin_headers)).status_code == 204
+        assert (await client.delete(f"/admin/attributes/{color['id']}", headers=admin_headers)).status_code == 204
+
+        hist_order = await client.get(f"/orders/{order_body['id']}", headers=buyer_headers)
+        assert hist_order.status_code == 200
+        hist_items = hist_order.json()["items"]
+        candle_line_3 = next(i for i in hist_items if i["item_id"] == prod_candle.id and i["quantity"] == 3)
+        assert candle_line_3["selected_attributes"] == [
+            {
+                "attribute_id": color["id"],
+                "attribute_name": "Color",
+                "type": "DROPDOWN",
+                "value_id": black["id"],
+                "value": "Black",
+            },
+            {
+                "attribute_id": msg["id"],
+                "attribute_name": "Personalized Message",
+                "type": "TEXTBOX",
+                "text_value": "Happy Birthday",
+            },
+        ]
+
+        # Admin order search also returns historical selected_attributes
+        admin_orders = (await client.get("/admin/orders/search?q=buyer@example.com", headers=admin_headers)).json()
+        assert len(admin_orders) == 1
+        assert any(
+            i["selected_attributes"] == candle_line_3["selected_attributes"]
+            for i in admin_orders[0]["items"]
+        )
+
+
 def test_openapi_schema_includes_all_attribute_endpoints_and_schemas():
     schema = app.openapi()
     paths = schema["paths"]
@@ -761,3 +1032,134 @@ def test_openapi_schema_includes_all_attribute_endpoints_and_schemas():
         "CartAttributeSelectionCreate",
     ):
         assert schema_name in components
+
+
+@pytest.mark.asyncio
+async def test_checkout_enforces_aggregate_stock_after_stock_drop_and_cart_line_delete_and_item_delete(attr_test_env):
+    session_factory, _ = attr_test_env
+    ctx = await _seed_actors_and_products(session_factory)
+    admin_headers = ctx["admin_headers"]
+    buyer_headers = ctx["buyer_headers"]
+    prod_candle = ctx["prod_candle"]  # stock = 5
+    prod_lamp = ctx["prod_lamp"]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        color = (await client.post("/admin/attributes", json={"attribute_name": "Color", "type": "DROPDOWN"}, headers=admin_headers)).json()
+        red = (await client.post(f"/admin/attributes/{color['id']}/values", json={"value": "Red"}, headers=admin_headers)).json()
+        black = (await client.post(f"/admin/attributes/{color['id']}/values", json={"value": "Black"}, headers=admin_headers)).json()
+
+        await client.post(
+            f"/admin/products/{prod_candle.id}/attributes",
+            json={"attribute_master_id": color["id"], "value_id": red["id"]},
+            headers=admin_headers,
+        )
+        await client.post(
+            f"/admin/products/{prod_candle.id}/attributes",
+            json={"attribute_master_id": color["id"], "value_id": black["id"]},
+            headers=admin_headers,
+        )
+        await client.post(
+            f"/admin/products/{prod_lamp.id}/attributes",
+            json={"attribute_master_id": color["id"], "value_id": black["id"]},
+            headers=admin_headers,
+        )
+
+        # Add 2 Red + 2 Black = 4 total (stock is 5)
+        l_red = (
+            await client.post(
+                "/cart/",
+                json={
+                    "item_id": prod_candle.id,
+                    "quantity": 2,
+                    "selected_attributes": [{"attribute_id": color["id"], "value_id": red["id"]}],
+                },
+                headers=buyer_headers,
+            )
+        ).json()
+        l_black = (
+            await client.post(
+                "/cart/",
+                json={
+                    "item_id": prod_candle.id,
+                    "quantity": 2,
+                    "selected_attributes": [{"attribute_id": color["id"], "value_id": black["id"]}],
+                },
+                headers=buyer_headers,
+            )
+        ).json()
+
+        # Ambiguous PUT /cart/{item_id} blocked when 2 variants exist; specific line PUT works
+        assert (
+            await client.put(
+                f"/cart/{prod_candle.id}",
+                json={"quantity": 1},
+                headers=buyer_headers,
+            )
+        ).status_code == 400
+        assert (
+            await client.put(
+                f"/cart/items/{l_black['id']}",
+                json={"quantity": 2},
+                headers=buyer_headers,
+            )
+        ).status_code == 200
+
+        # Reduce product stock to 3 -> aggregate cart qty (4) now exceeds stock (3) -> checkout fails!
+        assert (
+            await client.put(
+                f"/items/{prod_candle.id}",
+                json={"stock": 3},
+                headers=admin_headers,
+            )
+        ).status_code == 200
+        failed_order = await client.post("/orders/", headers=buyer_headers)
+        assert failed_order.status_code == 400
+        assert "Insufficient stock" in failed_order.json()["detail"]
+
+        # Remove just the Black line via DELETE /cart/items/{cart_item_id} -> remaining qty=2 <= 3 -> checkout succeeds!
+        assert (
+            await client.delete(
+                f"/cart/items/{l_black['id']}",
+                headers=buyer_headers,
+            )
+        ).status_code == 204
+        ok_order = await client.post("/orders/", headers=buyer_headers)
+        assert ok_order.status_code == 201
+        assert len(ok_order.json()["items"]) == 1
+        assert ok_order.json()["items"][0]["selected_attributes"][0]["value"] == "Red"
+
+        # Verify inactive attribute rejects new cart selection
+        assert (
+            await client.patch(
+                f"/admin/attributes/{color['id']}",
+                json={"is_active": False},
+                headers=admin_headers,
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/cart/",
+                json={
+                    "item_id": prod_candle.id,
+                    "quantity": 1,
+                    "selected_attributes": [{"attribute_id": color["id"], "value_id": red["id"]}],
+                },
+                headers=buyer_headers,
+            )
+        ).status_code == 400
+
+        # Deleting product without order history cascades its product_attribute_values mappings
+        assert (await client.delete(f"/items/{prod_lamp.id}", headers=admin_headers)).status_code == 204
+
+    async with session_factory() as db:
+        leftover_mappings = (
+            await db.execute(
+                select(func.count())
+                .select_from(ProductAttributeValue)
+                .where(ProductAttributeValue.product_id == prod_lamp.id)
+            )
+        ).scalar_one()
+        assert leftover_mappings == 0

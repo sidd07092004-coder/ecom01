@@ -104,6 +104,7 @@ async def test_put_cart_updates_quantity_and_returns_cart_item_in_db(cart_db_ses
         "category": "Electronics",
         "price": 99.99,
         "image": "https://example.com/image.jpg",
+        "selected_attributes": [],
     }
     assert get_resp.status_code == 200
     assert get_resp.json() == [body]

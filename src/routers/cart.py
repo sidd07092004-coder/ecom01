@@ -12,6 +12,10 @@ from ..models.item import Item
 from ..models.user import User
 from ..schemas.cart import CartItemCreate, CartItemUpdate, CartItemInDB
 from ..dependencies import get_current_user
+from ..services.attribute_service import (
+    canonical_selection_key,
+    validate_and_build_cart_selection_snapshot,
+)
 
 router = APIRouter(prefix="/cart", tags=["Cart"])
 
@@ -31,6 +35,7 @@ def _build_cart_item_response(cart_item: CartItem) -> CartItemInDB:
         category=cart_item.item.category,
         price=cart_item.item.price,
         image=cart_item.item.image,
+        selected_attributes=cart_item.selected_attributes or [],
     )
 
 
@@ -42,7 +47,12 @@ async def get_cart(
     """
     Retrieves the current user's persistent cart.
     """
-    query = select(CartItem).where(CartItem.user_id == current_user.id).options(selectinload(CartItem.item))
+    query = (
+        select(CartItem)
+        .where(CartItem.user_id == current_user.id)
+        .options(selectinload(CartItem.item))
+        .order_by(CartItem.id.asc())
+    )
     result = await db.execute(query)
     cart_items = result.scalars().all()
     valid_cart_items = [
@@ -59,9 +69,15 @@ async def add_item_to_cart(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Adds a new item to the user's cart or updates the quantity if it already exists.
-    Includes a check to ensure enough stock is available.
+    Adds a new item (with optional selected attributes) to the user's cart or merges quantity
+    into an existing line with identical normalized attribute selections.
     """
+    if item.quantity <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Quantity must be greater than zero",
+        )
+
     item_query = select(Item).where(Item.id == item.item_id)
     result = await db.execute(item_query)
     db_item = result.scalars().first()
@@ -71,37 +87,147 @@ async def add_item_to_cart(
             detail="Item not found",
         )
 
-    cart_item_query = select(CartItem).where(
-        (CartItem.user_id == current_user.id) & (CartItem.item_id == item.item_id)
-    ).options(selectinload(CartItem.item))
+    selected_snapshot = await validate_and_build_cart_selection_snapshot(
+        db,
+        product_id=item.item_id,
+        selections=item.selected_attributes,
+    )
+    target_key = canonical_selection_key(selected_snapshot)
+
+    cart_item_query = (
+        select(CartItem)
+        .where(
+            (CartItem.user_id == current_user.id) & (CartItem.item_id == item.item_id)
+        )
+        .options(selectinload(CartItem.item))
+        .order_by(CartItem.id.asc())
+    )
     result = await db.execute(cart_item_query)
-    existing_cart_item = result.scalars().first()
+    existing_cart_items = result.scalars().all()
 
-    new_quantity = item.quantity
-    if existing_cart_item:
-        new_quantity += existing_cart_item.quantity
-
-    if new_quantity > db_item.stock:
+    current_total_quantity = sum(ci.quantity for ci in existing_cart_items)
+    if current_total_quantity + item.quantity > db_item.stock:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Insufficient stock for '{db_item.name}'. Only {db_item.stock} available.",
         )
 
-    if existing_cart_item:
-        existing_cart_item.quantity = new_quantity
+    matching_cart_item = next(
+        (
+            ci
+            for ci in existing_cart_items
+            if canonical_selection_key(ci.selected_attributes) == target_key
+        ),
+        None,
+    )
+
+    if matching_cart_item is not None:
+        matching_cart_item.quantity += item.quantity
+        matching_cart_item.selected_attributes = selected_snapshot
         await db.commit()
-        await db.refresh(existing_cart_item, attribute_names=["id", "item_id", "quantity", "item"])
-        return _build_cart_item_response(existing_cart_item)
+        await db.refresh(
+            matching_cart_item,
+            attribute_names=["id", "item_id", "quantity", "selected_attributes", "item"],
+        )
+        return _build_cart_item_response(matching_cart_item)
 
     new_cart_item = CartItem(
         user_id=current_user.id,
         item_id=item.item_id,
         quantity=item.quantity,
+        selected_attributes=selected_snapshot,
     )
     db.add(new_cart_item)
     await db.commit()
-    await db.refresh(new_cart_item, attribute_names=["id", "item_id", "quantity", "item"])
+    await db.refresh(
+        new_cart_item,
+        attribute_names=["id", "item_id", "quantity", "selected_attributes", "item"],
+    )
     return _build_cart_item_response(new_cart_item)
+
+
+@router.put("/items/{cart_item_id}", response_model=CartItemInDB)
+async def update_cart_line_by_id(
+    cart_item_id: int,
+    update_data: CartItemUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Updates the quantity of a specific cart line by its cart_item_id,
+    enforcing aggregate product stock across all attribute variants in the cart.
+    """
+    if update_data.quantity <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Quantity must be greater than zero",
+        )
+
+    cart_item = (
+        await db.execute(
+            select(CartItem)
+            .where((CartItem.id == cart_item_id) & (CartItem.user_id == current_user.id))
+            .options(selectinload(CartItem.item))
+        )
+    ).scalars().first()
+
+    if not cart_item:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Item not found in cart",
+        )
+    if cart_item.item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Related product not found",
+        )
+
+    sibling_lines = (
+        await db.execute(
+            select(CartItem).where(
+                (CartItem.user_id == current_user.id)
+                & (CartItem.item_id == cart_item.item_id)
+                & (CartItem.id != cart_item.id)
+            )
+        )
+    ).scalars().all()
+    other_lines_qty = sum(line.quantity for line in sibling_lines)
+
+    if other_lines_qty + update_data.quantity > cart_item.item.stock:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Insufficient stock for '{cart_item.item.name}'. Only {cart_item.item.stock} available.",
+        )
+
+    cart_item.quantity = update_data.quantity
+    await db.commit()
+    await db.refresh(
+        cart_item,
+        attribute_names=["id", "item_id", "quantity", "selected_attributes", "item"],
+    )
+    return _build_cart_item_response(cart_item)
+
+
+@router.delete("/items/{cart_item_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_cart_line_by_id(
+    cart_item_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Removes one specific cart line by cart_item_id.
+    """
+    result = await db.execute(
+        delete(CartItem).where(
+            (CartItem.id == cart_item_id) & (CartItem.user_id == current_user.id)
+        )
+    )
+    if result.rowcount == 0:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Item not found in cart",
+        )
+    await db.commit()
 
 
 @router.put("/{item_id}", response_model=CartItemInDB)
@@ -121,17 +247,30 @@ async def update_cart_item(
             detail="Quantity must be greater than zero",
         )
 
-    cart_item_query = select(CartItem).where(
-        (CartItem.user_id == current_user.id) & (CartItem.item_id == item_id)
-    ).options(selectinload(CartItem.item))
+    cart_item_query = (
+        select(CartItem)
+        .where(
+            (CartItem.user_id == current_user.id) & (CartItem.item_id == item_id)
+        )
+        .options(selectinload(CartItem.item))
+        .order_by(CartItem.id.asc())
+    )
     result = await db.execute(cart_item_query)
-    cart_item = result.scalars().first()
+    cart_items = result.scalars().all()
 
-    if not cart_item:
+    if not cart_items:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Item not found in cart",
         )
+
+    if len(cart_items) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Multiple attribute variants exist for this item in cart. Use /cart/items/{cart_item_id} to update a specific cart line.",
+        )
+
+    cart_item = cart_items[0]
 
     if cart_item.item is None:
         raise HTTPException(
@@ -148,7 +287,10 @@ async def update_cart_item(
     cart_item.quantity = update_data.quantity
     try:
         await db.commit()
-        await db.refresh(cart_item, attribute_names=["id", "item_id", "quantity", "item"])
+        await db.refresh(
+            cart_item,
+            attribute_names=["id", "item_id", "quantity", "selected_attributes", "item"],
+        )
     except SQLAlchemyError as exc:
         await db.rollback()
         raise HTTPException(
@@ -166,7 +308,7 @@ async def remove_item_from_cart(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Removes a specific item from the user's cart.
+    Removes all cart lines for a specific item_id from the user's cart.
     """
     delete_query = delete(CartItem).where(
         (CartItem.user_id == current_user.id) & (CartItem.item_id == item_id)
