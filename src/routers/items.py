@@ -3,16 +3,22 @@
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from ..database import get_db
 from ..dependencies import get_admin_user
+from ..models.attribute import ProductAttributeValue
 from ..models.category import Category
 from ..models.item import Item
 from ..models.user import User
 from ..schemas.item import ItemCreate, ItemInDBAdmin, ItemInDBPublic, ItemUpdate
+from ..services.attribute_service import (
+    build_item_admin_response,
+    build_item_public_response,
+    product_attribute_load_options,
+)
 from ..services.category_service import resolve_or_create_category
 from ..services.media_storage import delete_storage_file
 
@@ -105,8 +111,14 @@ async def create_item(
     new_item = Item(**payload, category=synced_name, category_id=synced_id)
     db.add(new_item)
     await db.commit()
-    await db.refresh(new_item, attribute_names=["id", "images", "created_at"])
-    return new_item
+    created_item = (
+        await db.execute(
+            select(Item)
+            .options(selectinload(Item.images), *product_attribute_load_options())
+            .where(Item.id == new_item.id)
+        )
+    ).scalars().first()
+    return build_item_public_response(created_item)
 
 
 @router.get("/products/search", response_model=List[ItemInDBPublic])
@@ -114,7 +126,7 @@ async def search_products(q: Optional[str] = None, db: AsyncSession = Depends(ge
     """
     Performs a case-insensitive search for items based on name, description, or category.
     """
-    query = select(Item).options(selectinload(Item.images))
+    query = select(Item).options(selectinload(Item.images), *product_attribute_load_options())
     if q:
         search_term = f"%{q.lower()}%"
         query = query.where(
@@ -124,7 +136,7 @@ async def search_products(q: Optional[str] = None, db: AsyncSession = Depends(ge
         )
 
     result = await db.execute(query)
-    return result.scalars().all()
+    return [build_item_public_response(item) for item in result.scalars().all()]
 
 
 @router.get("/admin_stock", response_model=List[ItemInDBAdmin])
@@ -133,11 +145,11 @@ async def get_all_items_with_stock(
     current_user: User = Depends(get_admin_user),
 ):
     """
-    Retrieves all items with their stock levels. Only accessible by admins.
+    Retrieves all items with their stock levels and active/inactive attribute mappings. Only accessible by admins.
     """
-    query = select(Item).options(selectinload(Item.images))
+    query = select(Item).options(selectinload(Item.images), *product_attribute_load_options())
     result = await db.execute(query)
-    return result.scalars().all()
+    return [build_item_admin_response(item) for item in result.scalars().all()]
 
 
 @router.get("/homepage/latest", response_model=List[ItemInDBPublic])
@@ -147,12 +159,12 @@ async def get_latest_items(db: AsyncSession = Depends(get_db)):
     """
     query = (
         select(Item)
-        .options(selectinload(Item.images))
+        .options(selectinload(Item.images), *product_attribute_load_options())
         .order_by(Item.created_at.desc())
         .limit(8)
     )
     result = await db.execute(query)
-    return result.scalars().all()
+    return [build_item_public_response(item) for item in result.scalars().all()]
 
 
 @router.get("/homepage/featured", response_model=List[ItemInDBPublic])
@@ -162,12 +174,12 @@ async def get_featured_items(db: AsyncSession = Depends(get_db)):
     """
     query = (
         select(Item)
-        .options(selectinload(Item.images))
+        .options(selectinload(Item.images), *product_attribute_load_options())
         .where(Item.is_featured == True)
         .limit(4)
     )
     result = await db.execute(query)
-    return result.scalars().all()
+    return [build_item_public_response(item) for item in result.scalars().all()]
 
 
 @router.get("/products", response_model=List[ItemInDBPublic])
@@ -175,9 +187,9 @@ async def get_all_products(db: AsyncSession = Depends(get_db)):
     """
     Retrieves all products from the database.
     """
-    query = select(Item).options(selectinload(Item.images))
+    query = select(Item).options(selectinload(Item.images), *product_attribute_load_options())
     result = await db.execute(query)
-    return result.scalars().all()
+    return [build_item_public_response(item) for item in result.scalars().all()]
 
 
 @router.get("/products/categories", response_model=List[str])
@@ -195,9 +207,13 @@ async def get_products_by_category(category: str, db: AsyncSession = Depends(get
     """
     Retrieves items by category.
     """
-    query = select(Item).options(selectinload(Item.images)).where(Item.category == category)
+    query = (
+        select(Item)
+        .options(selectinload(Item.images), *product_attribute_load_options())
+        .where(Item.category == category)
+    )
     result = await db.execute(query)
-    return result.scalars().all()
+    return [build_item_public_response(item) for item in result.scalars().all()]
 
 
 @router.get("/{item_id}", response_model=ItemInDBPublic)
@@ -205,7 +221,11 @@ async def get_product_by_id(item_id: int, db: AsyncSession = Depends(get_db)):
     """
     Retrieves a single product by its ID.
     """
-    query = select(Item).options(selectinload(Item.images)).where(Item.id == item_id)
+    query = (
+        select(Item)
+        .options(selectinload(Item.images), *product_attribute_load_options())
+        .where(Item.id == item_id)
+    )
     result = await db.execute(query)
     item = result.scalars().first()
     if not item:
@@ -213,7 +233,7 @@ async def get_product_by_id(item_id: int, db: AsyncSession = Depends(get_db)):
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Item not found",
         )
-    return item
+    return build_item_public_response(item)
 
 
 @router.put("/{item_id}", response_model=ItemInDBPublic)
@@ -226,7 +246,11 @@ async def update_item(
     """
     Updates an existing item by ID and synchronizes its Category relationship. Only accessible by admins.
     """
-    query = select(Item).options(selectinload(Item.images)).where(Item.id == item_id)
+    query = (
+        select(Item)
+        .options(selectinload(Item.images), *product_attribute_load_options())
+        .where(Item.id == item_id)
+    )
     result = await db.execute(query)
     db_item = result.scalars().first()
     if not db_item:
@@ -256,8 +280,14 @@ async def update_item(
         db_item.category_id = synced_id
 
     await db.commit()
-    await db.refresh(db_item, attribute_names=["images"])
-    return db_item
+    updated_item = (
+        await db.execute(
+            select(Item)
+            .options(selectinload(Item.images), *product_attribute_load_options())
+            .where(Item.id == item_id)
+        )
+    ).scalars().first()
+    return build_item_public_response(updated_item)
 
 
 @router.delete("/{item_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -279,6 +309,10 @@ async def delete_item(
         )
 
     storage_keys = [img.storage_key for img in item.images]
+    if db.get_bind().dialect.name == "sqlite":
+        await db.execute(
+            delete(ProductAttributeValue).where(ProductAttributeValue.product_id == item_id)
+        )
     await db.delete(item)
     await db.commit()
 

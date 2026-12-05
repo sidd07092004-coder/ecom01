@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from ..database import get_db
+from ..models.attribute import ProductAttributeValue
 from ..models.category import Category
 from ..models.category_image import CategoryImage
 from ..models.item import Item
@@ -18,6 +19,10 @@ from ..schemas.media import (
     PublicImageResponse,
     PublicProductResponse,
     PublicProductSummary,
+)
+from ..services.attribute_service import (
+    build_public_product_attributes,
+    product_attribute_load_options,
 )
 
 router = APIRouter(prefix="/public", tags=["Public"])
@@ -53,6 +58,7 @@ def _build_public_product_response(item: Item) -> PublicProductResponse:
         image=item.image,
         primary_image_url=_resolve_primary_url(images, fallback_url=item.image),
         images=[PublicImageResponse.model_validate(img) for img in images],
+        attributes=build_public_product_attributes(item),
         is_featured=bool(item.is_featured),
         created_at=item.created_at,
     )
@@ -72,6 +78,7 @@ def _build_public_category_response(category: Category) -> PublicCategoryRespons
             image=item.image,
             primary_image_url=_resolve_primary_url(list(item.images or []), fallback_url=item.image),
             is_featured=bool(item.is_featured),
+            attributes=build_public_product_attributes(item),
             created_at=item.created_at,
         )
         for item in products
@@ -90,11 +97,15 @@ def _build_public_category_response(category: Category) -> PublicCategoryRespons
 @router.get("/products", response_model=List[PublicProductResponse])
 async def list_public_products(db: AsyncSession = Depends(get_db)):
     """
-    List all products with their category details and uploaded images (no stock exposed).
+    List all products with their category details, active dynamic attributes, and uploaded images (no stock exposed).
     """
     result = await db.execute(
         select(Item)
-        .options(selectinload(Item.images), selectinload(Item.category_rel))
+        .options(
+            selectinload(Item.images),
+            selectinload(Item.category_rel),
+            *product_attribute_load_options(),
+        )
         .order_by(Item.id.asc())
     )
     items = result.scalars().all()
@@ -104,11 +115,15 @@ async def list_public_products(db: AsyncSession = Depends(get_db)):
 @router.get("/products/{product_id}", response_model=PublicProductResponse)
 async def get_public_product(product_id: int, db: AsyncSession = Depends(get_db)):
     """
-    Retrieve one public product with its category details and uploaded images (no stock exposed).
+    Retrieve one public product with its category details, active dynamic attributes, and uploaded images (no stock exposed).
     """
     result = await db.execute(
         select(Item)
-        .options(selectinload(Item.images), selectinload(Item.category_rel))
+        .options(
+            selectinload(Item.images),
+            selectinload(Item.category_rel),
+            *product_attribute_load_options(),
+        )
         .where(Item.id == product_id)
     )
     item = result.scalars().first()
@@ -156,6 +171,12 @@ async def list_public_categories(db: AsyncSession = Depends(get_db)):
         .options(
             selectinload(Category.images),
             selectinload(Category.products).selectinload(Item.images),
+            selectinload(Category.products)
+            .selectinload(Item.attribute_mappings)
+            .selectinload(ProductAttributeValue.attribute),
+            selectinload(Category.products)
+            .selectinload(Item.attribute_mappings)
+            .selectinload(ProductAttributeValue.attribute_value),
         )
         .order_by(Category.name.asc(), Category.id.asc())
     )
@@ -173,6 +194,12 @@ async def get_public_category(category_id: int, db: AsyncSession = Depends(get_d
         .options(
             selectinload(Category.images),
             selectinload(Category.products).selectinload(Item.images),
+            selectinload(Category.products)
+            .selectinload(Item.attribute_mappings)
+            .selectinload(ProductAttributeValue.attribute),
+            selectinload(Category.products)
+            .selectinload(Item.attribute_mappings)
+            .selectinload(ProductAttributeValue.attribute_value),
         )
         .where(Category.id == category_id)
     )

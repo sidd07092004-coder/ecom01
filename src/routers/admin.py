@@ -28,6 +28,10 @@ from ..schemas.media import (
 )
 from ..schemas.order import OrderInDB
 from ..schemas.user import UserInDB, UserUpdateAdmin
+from ..services.attribute_service import (
+    build_item_admin_response,
+    product_attribute_load_options,
+)
 from ..services.category_service import slugify_category_name
 from ..services.image_crud import (
     delete_image_record,
@@ -133,9 +137,9 @@ async def search_admin_products(
 ):
     """
     Performs a case-insensitive search for items based on name, description, or category.
-    Includes stock information and is only accessible by admins.
+    Includes stock information and active/inactive attribute mappings, and is only accessible by admins.
     """
-    query = select(Item).options(selectinload(Item.images))
+    query = select(Item).options(selectinload(Item.images), *product_attribute_load_options())
     if q:
         search_term = f"%{q.lower()}%"
         query = query.where(
@@ -145,7 +149,7 @@ async def search_admin_products(
         )
 
     result = await db.execute(query)
-    return result.scalars().all()
+    return [build_item_admin_response(item) for item in result.scalars().all()]
 
 
 @router.get("/orders/search", response_model=List[OrderInDB])

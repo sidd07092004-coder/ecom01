@@ -565,6 +565,159 @@ async def test_attribute_values_and_product_mapping_crud_validations(attr_test_e
         ).json() == []
 
 
+@pytest.mark.asyncio
+async def test_public_and_admin_product_endpoints_and_no_n_plus_1(attr_test_env):
+    session_factory, engine = attr_test_env
+    ctx = await _seed_actors_and_products(session_factory)
+    admin_headers = ctx["admin_headers"]
+    category = ctx["category"]
+    prod_candle = ctx["prod_candle"]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        color = (
+            await client.post(
+                "/admin/attributes",
+                json={"attribute_name": "Color", "type": "DROPDOWN"},
+                headers=admin_headers,
+            )
+        ).json()
+        size = (
+            await client.post(
+                "/admin/attributes",
+                json={"attribute_name": "Size", "type": "DISPLAY_ONLY"},
+                headers=admin_headers,
+            )
+        ).json()
+        msg = (
+            await client.post(
+                "/admin/attributes",
+                json={"attribute_name": "Personalized Message", "type": "TEXTBOX"},
+                headers=admin_headers,
+            )
+        ).json()
+        hidden_attr = (
+            await client.post(
+                "/admin/attributes",
+                json={"attribute_name": "Internal Tag", "type": "DISPLAY_ONLY"},
+                headers=admin_headers,
+            )
+        ).json()
+
+        red = (await client.post(f"/admin/attributes/{color['id']}/values", json={"value": "Red"}, headers=admin_headers)).json()
+        black = (await client.post(f"/admin/attributes/{color['id']}/values", json={"value": "Black"}, headers=admin_headers)).json()
+        v12 = (await client.post(f"/admin/attributes/{size['id']}/values", json={"value": "12 Inches"}, headers=admin_headers)).json()
+        v_tag = (await client.post(f"/admin/attributes/{hidden_attr['id']}/values", json={"value": "VIP"}, headers=admin_headers)).json()
+
+        # Map all 4 attributes to Decorative Candle
+        for payload in (
+            {"attribute_master_id": color["id"], "value_id": red["id"]},
+            {"attribute_master_id": color["id"], "value_id": black["id"]},
+            {"attribute_master_id": size["id"], "value_id": v12["id"]},
+            {"attribute_master_id": msg["id"], "value_id": None},
+            {"attribute_master_id": hidden_attr["id"], "value_id": v_tag["id"]},
+        ):
+            assert (
+                await client.post(
+                    f"/admin/products/{prod_candle.id}/attributes",
+                    json=payload,
+                    headers=admin_headers,
+                )
+            ).status_code == 201
+
+        # Deactivate 'Black' value and 'Internal Tag' attribute
+        assert (await client.patch(f"/admin/attribute-values/{black['id']}", json={"is_active": False}, headers=admin_headers)).status_code == 200
+        assert (await client.patch(f"/admin/attributes/{hidden_attr['id']}", json={"is_active": False}, headers=admin_headers)).status_code == 200
+
+        expected_public_attrs = [
+            {
+                "attribute_id": color["id"],
+                "attribute_name": "Color",
+                "type": "DROPDOWN",
+                "values": [{"value_id": red["id"], "value": "Red"}],
+            },
+            {
+                "attribute_id": size["id"],
+                "attribute_name": "Size",
+                "type": "DISPLAY_ONLY",
+                "values": [{"value_id": v12["id"], "value": "12 Inches"}],
+            },
+            {
+                "attribute_id": msg["id"],
+                "attribute_name": "Personalized Message",
+                "type": "TEXTBOX",
+                "values": [],
+            },
+        ]
+
+        # Check all public product endpoints consistently return only active attributes & active values
+        pub_detail = (await client.get(f"/public/products/{prod_candle.id}")).json()
+        assert pub_detail["attributes"] == expected_public_attrs
+        assert "stock" not in pub_detail
+
+        pub_list = (await client.get("/public/products")).json()
+        candle_pub = next(p for p in pub_list if p["id"] == prod_candle.id)
+        assert candle_pub["attributes"] == expected_public_attrs
+
+        pub_cat = (await client.get(f"/public/categories/{category.id}")).json()
+        candle_in_cat = next(p for p in pub_cat["products"] if p["id"] == prod_candle.id)
+        assert candle_in_cat["attributes"] == expected_public_attrs
+
+        pub_cats = (await client.get("/public/categories")).json()
+        candle_in_cats = next(p for c in pub_cats if c["id"] == category.id for p in c["products"] if p["id"] == prod_candle.id)
+        assert candle_in_cats["attributes"] == expected_public_attrs
+
+        # Legacy public item endpoints also include active attributes
+        for url in (
+            f"/items/{prod_candle.id}",
+            "/items/products",
+            "/items/homepage/latest",
+            "/items/homepage/featured",
+            "/items/products/search?q=Candle",
+            "/items/products/Candles",
+        ):
+            resp = await client.get(url)
+            assert resp.status_code == 200
+            payload = resp.json()
+            target = payload if isinstance(payload, dict) else next(p for p in payload if p["id"] == prod_candle.id)
+            assert target["attributes"] == expected_public_attrs
+
+        # Admin product endpoints expose both active attributes and full active/inactive mappings
+        admin_stock = (await client.get("/items/admin_stock", headers=admin_headers)).json()
+        admin_candle = next(p for p in admin_stock if p["id"] == prod_candle.id)
+        assert admin_candle["stock"] == 5
+        assert admin_candle["attributes"] == expected_public_attrs
+        assert len(admin_candle["attribute_mappings"]) == 5
+        inactive_mapping = next(m for m in admin_candle["attribute_mappings"] if m["value_id"] == black["id"])
+        assert inactive_mapping["value_is_active"] is False
+
+        admin_search = (await client.get("/admin/products/search?q=Candle", headers=admin_headers)).json()
+        assert len(admin_search[0]["attribute_mappings"]) == 5
+
+        # Reactivating 'Black' makes it visible in public API again without recreating mappings
+        assert (await client.patch(f"/admin/attribute-values/{black['id']}", json={"is_active": True}, headers=admin_headers)).status_code == 200
+        pub_after_react = (await client.get(f"/public/products/{prod_candle.id}")).json()
+        color_entry = next(a for a in pub_after_react["attributes"] if a["attribute_id"] == color["id"])
+        assert [v["value"] for v in color_entry["values"]] == ["Red", "Black"]
+
+        # Verify no N+1 queries when listing multiple products with attributes
+        query_count = 0
+
+        def _count_queries(_conn, _cursor, _statement, _parameters, _context, _executemany):
+            nonlocal query_count
+            query_count += 1
+
+        event.listen(engine.sync_engine, "before_cursor_execute", _count_queries)
+        try:
+            await client.get("/public/products")
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _count_queries)
+        # Batched selectinload should use a small constant number of queries (Items + images + category + mappings + attrs + vals = <= 7)
+        assert query_count <= 7
+
+
 def test_openapi_schema_includes_all_attribute_endpoints_and_schemas():
     schema = app.openapi()
     paths = schema["paths"]

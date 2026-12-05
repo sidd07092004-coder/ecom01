@@ -6,6 +6,8 @@ from typing import List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .attribute import PublicProductAttributeResponse
+
 
 class PublicImageResponse(BaseModel):
     """Publicly safe image metadata and URL (never exposes storage keys or paths)."""
@@ -142,6 +144,7 @@ class PublicProductSummary(BaseModel):
     image: Optional[str] = None
     primary_image_url: Optional[str] = None
     is_featured: bool = False
+    attributes: List[PublicProductAttributeResponse] = Field(default_factory=list)
     created_at: Optional[datetime] = None
 
 
@@ -159,6 +162,7 @@ class PublicProductResponse(BaseModel):
     image: Optional[str] = None
     primary_image_url: Optional[str] = None
     images: List[PublicImageResponse] = Field(default_factory=list)
+    attributes: List[PublicProductAttributeResponse] = Field(default_factory=list)
     is_featured: bool = False
     created_at: Optional[datetime] = None
 

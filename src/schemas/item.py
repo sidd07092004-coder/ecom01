@@ -5,6 +5,7 @@ from typing import List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .attribute import ProductAttributeMappingResponse, PublicProductAttributeResponse
 from .media import PublicImageResponse
 
 
@@ -60,6 +61,7 @@ class ItemInDBPublic(ItemBase):
     category_id: Optional[int] = None
     primary_image_url: Optional[str] = None
     images: List[PublicImageResponse] = Field(default_factory=list)
+    attributes: List[PublicProductAttributeResponse] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -79,9 +81,10 @@ class ItemInDBPublic(ItemBase):
 class ItemInDBAdmin(ItemInDBPublic):
     """
     Pydantic schema for an item as it appears in the database for admin view.
-    Includes the stock field.
+    Includes the stock field and full active/inactive attribute mappings.
     """
     stock: int
+    attribute_mappings: List[ProductAttributeMappingResponse] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
 
