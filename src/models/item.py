@@ -36,3 +36,10 @@ class Item(Base):
         passive_deletes=True,
         order_by="desc(ProductImage.is_primary), asc(ProductImage.sort_order), asc(ProductImage.id)",
     )
+    attribute_mappings = relationship(
+        "ProductAttributeValue",
+        back_populates="product",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="asc(ProductAttributeValue.id)",
+    )

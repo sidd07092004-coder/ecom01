@@ -6,6 +6,7 @@ from .revoked_token import RevokedToken
 from .category import Category
 from .product_image import ProductImage
 from .category_image import CategoryImage
+from .attribute import AttributeMaster, AttributeMasterValue, ProductAttributeValue
 
 __all__ = [
     "User",
@@ -17,4 +18,7 @@ __all__ = [
     "Category",
     "ProductImage",
     "CategoryImage",
+    "AttributeMaster",
+    "AttributeMasterValue",
+    "ProductAttributeValue",
 ]

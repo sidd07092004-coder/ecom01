@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .database import check_database_connection
 from .dependencies import get_current_user
-from .routers import admin, auth, cart, items, orders, public
+from .routers import admin, attributes, auth, cart, items, orders, public
 from .services.media_storage import ensure_media_directories, get_media_root
 
 
@@ -71,6 +71,7 @@ app.include_router(public.router)
 app.include_router(cart.router, dependencies=[Depends(get_current_user)])
 app.include_router(orders.router, dependencies=[Depends(get_current_user)])
 app.include_router(admin.router)
+app.include_router(attributes.router)
 
 
 @app.on_event("startup")
