@@ -260,13 +260,19 @@ async def get_my_orders(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Retrieves all past orders for the authenticated user.
+    Retrieves all past orders for the authenticated user, sorted newest-first.
     """
-    query = (select(Order).where(Order.user_id == current_user.id).options(selectinload(Order.items)).order_by(Order.created_at.desc()))
+    query = (
+        select(Order)
+        .where(Order.user_id == current_user.id)
+        .options(selectinload(Order.items))
+        .order_by(Order.created_at.desc(), Order.id.desc())
+    )
     result = await db.execute(query)
     orders = result.scalars().all()
     
     return orders
+
 
 @router.get("/all", response_model=List[OrderInDB])
 async def get_all_orders(
@@ -274,9 +280,13 @@ async def get_all_orders(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Retrieves all orders executed till date (only for admin).
+    Retrieves all customer orders executed till date, sorted newest-first (only for admin).
     """
-    query = (select(Order).options(selectinload(Order.items)).where(Order.user_id == current_user.id))
+    query = (
+        select(Order)
+        .options(selectinload(Order.items))
+        .order_by(Order.created_at.desc(), Order.id.desc())
+    )
     result = await db.execute(query)
     orders = result.scalars().all()
     
