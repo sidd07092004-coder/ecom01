@@ -1,11 +1,12 @@
 # src/routers/admin.py
 
+import logging
 from datetime import datetime, timezone
 from typing import List, Optional
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy import func, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -47,6 +48,7 @@ from ..services.image_crud import (
 from ..services.media_storage import delete_storage_file
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
+logger = logging.getLogger(__name__)
 
 
 async def _ensure_product_exists(db: AsyncSession, product_id: int) -> None:
@@ -71,20 +73,47 @@ async def _ensure_category_exists(db: AsyncSession, category_id: int) -> None:
         )
 
 
-@router.get("/users", response_model=List[UserInDB])
+@router.get(
+    "/users",
+    response_model=List[UserInDB],
+    summary="List all users (admin only)",
+    responses={
+        401: {"description": "Authentication credentials were missing, invalid, or revoked"},
+        403: {"description": "Admin privileges required"},
+        500: {"description": "Internal database error while retrieving users"},
+    },
+)
 async def get_all_users(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_admin_user),
 ):
     """
-    Retrieves a list of all users. Only accessible by admins.
+    Retrieves a list of all users safely without exposing sensitive credentials.
+    Only accessible by admins.
     """
-    users_query = select(User)
-    result = await db.execute(users_query)
-    return result.scalars().all()
+    try:
+        users_query = select(User).order_by(User.id.asc())
+        result = await db.execute(users_query)
+        return result.scalars().all()
+    except SQLAlchemyError as exc:
+        logger.exception("Database error retrieving users list")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to retrieve users.",
+        ) from exc
 
 
-@router.put("/users/{user_id}/admin", response_model=UserInDB)
+@router.put(
+    "/users/{user_id}/admin",
+    response_model=UserInDB,
+    summary="Update a user's admin status (admin only)",
+    responses={
+        401: {"description": "Authentication credentials were missing, invalid, or revoked"},
+        403: {"description": "Admin privileges required"},
+        404: {"description": "User not found"},
+        500: {"description": "Internal database error while updating user admin status"},
+    },
+)
 async def update_user_admin_status(
     user_id: int,
     update_data: UserUpdateAdmin,
@@ -104,10 +133,18 @@ async def update_user_admin_status(
             detail="User not found",
         )
 
-    user.is_admin = update_data.is_admin
-    await db.commit()
-    await db.refresh(user)
-    return user
+    try:
+        user.is_admin = update_data.is_admin
+        await db.commit()
+        await db.refresh(user)
+        return user
+    except SQLAlchemyError as exc:
+        await db.rollback()
+        logger.exception("Database error updating admin status for user_id=%s", user_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to update user admin status.",
+        ) from exc
 
 
 @router.delete("/users/{user_id}", status_code=status.HTTP_204_NO_CONTENT)

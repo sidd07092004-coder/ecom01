@@ -52,7 +52,7 @@ class TestUserSchemas:
             UserLogin(email="not-an-email", password="password123")
 
     def test_user_in_db_schema(self):
-        """Test UserInDB schema structure."""
+        """Test UserInDB schema handles both populated and nullable DB columns safely."""
         from src.schemas.user import UserInDB
 
         user_data = {
@@ -70,6 +70,19 @@ class TestUserSchemas:
         user = UserInDB(**user_data)
         assert user.id == 1
         assert user.is_admin is False
+        assert user.Phone_Number == "1234567890"
+
+        nullable_user = UserInDB(
+            id=2,
+            email="admin@example.com",
+            is_admin=None,
+            created_at=None,
+            Name="Seeded Admin",
+            Phone_Number=None,
+        )
+        assert nullable_user.Phone_Number is None
+        assert nullable_user.created_at is None
+        assert nullable_user.is_admin is False
 
     def test_token_schema(self):
         """Test Token schema structure."""

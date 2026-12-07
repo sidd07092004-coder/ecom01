@@ -26,21 +26,26 @@ class UserLogin(BaseModel):
 
 class UserInDB(BaseModel):
     """
-    Pydantic schema for a user object as it would appear in the database.
+    Pydantic schema for a safe user response matching User database nullability.
+    Never exposes hashed_password, password, or session token fields.
     """
     id: int
     email: EmailStr
     is_admin: bool = False
-    created_at: datetime
+    created_at: Optional[datetime] = None
     Name: str
-    Phone_Number: str
+    Phone_Number: Optional[str] = None
     Address: Optional[str] = None
     City: Optional[str] = None
     State: Optional[str] = None
     Zip: Optional[str] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("is_admin", mode="before")
+    @classmethod
+    def _coerce_null_is_admin(cls, value: Optional[bool]) -> bool:
+        return False if value is None else bool(value)
 
 class UserUpdateAdmin(BaseModel):
     """
