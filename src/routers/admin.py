@@ -613,9 +613,18 @@ async def delete_admin_category(
 )
 async def upload_product_image(
     product_id: int,
-    file: UploadFile = File(...),
-    is_primary: Optional[bool] = Form(None),
-    sort_order: Optional[int] = Form(None),
+    file: UploadFile = File(
+        ...,
+        description="Product image file (JPEG, PNG, WEBP)",
+    ),
+    is_primary: Optional[bool] = Form(
+        default=None,
+        description="Optional flag to mark this uploaded image as primary",
+    ),
+    sort_order: Optional[int] = Form(
+        default=None,
+        description="Optional non-negative display sort order",
+    ),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_admin_user),
 ):
@@ -664,9 +673,18 @@ async def get_product_images(
 async def replace_product_image(
     product_id: int,
     image_id: int,
-    file: Optional[UploadFile] = File(None),
-    is_primary: Optional[bool] = Form(None),
-    sort_order: Optional[int] = Form(None),
+    file: Optional[UploadFile] = File(
+        default=None,
+        description="Optional replacement image file (JPEG, PNG, WEBP)",
+    ),
+    is_primary: Optional[bool] = Form(
+        default=None,
+        description="Optional flag to mark or unmark this image as primary",
+    ),
+    sort_order: Optional[int] = Form(
+        default=None,
+        description="Optional non-negative display sort order",
+    ),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_admin_user),
 ):
@@ -717,9 +735,18 @@ async def delete_product_image(
 )
 async def upload_category_image(
     category_id: int,
-    file: UploadFile = File(...),
-    is_primary: Optional[bool] = Form(None),
-    sort_order: Optional[int] = Form(None),
+    file: UploadFile = File(
+        ...,
+        description="Category image file (JPEG, PNG, WEBP)",
+    ),
+    is_primary: Optional[bool] = Form(
+        default=None,
+        description="Optional flag to mark this uploaded image as primary",
+    ),
+    sort_order: Optional[int] = Form(
+        default=None,
+        description="Optional non-negative display sort order",
+    ),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_admin_user),
 ):
@@ -768,9 +795,18 @@ async def get_category_images(
 async def replace_category_image(
     category_id: int,
     image_id: int,
-    file: Optional[UploadFile] = File(None),
-    is_primary: Optional[bool] = Form(None),
-    sort_order: Optional[int] = Form(None),
+    file: Optional[UploadFile] = File(
+        default=None,
+        description="Optional replacement image file (JPEG, PNG, WEBP)",
+    ),
+    is_primary: Optional[bool] = Form(
+        default=None,
+        description="Optional flag to mark or unmark this image as primary",
+    ),
+    sort_order: Optional[int] = Form(
+        default=None,
+        description="Optional non-negative display sort order",
+    ),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_admin_user),
 ):

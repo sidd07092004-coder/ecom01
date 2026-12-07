@@ -543,3 +543,164 @@ async def test_public_endpoints_legacy_fallback_and_product_delete_cleanup(media
         cat_filename = cat_img_url.rsplit("/", 1)[-1]
         assert (media_dir / "categories" / cat_filename).exists()
         assert (await client.get(cat_img_url)).status_code == 200
+
+
+def test_swagger_openapi_image_upload_and_replace_binary_file_controls():
+    app.openapi_schema = None
+    schema = app.openapi()
+    components = schema["components"]["schemas"]
+
+    for path, expect_file_required in (
+        ("/admin/products/{product_id}/images", True),
+        ("/admin/products/{product_id}/images/{image_id}", False),
+        ("/admin/categories/{category_id}/images", True),
+        ("/admin/categories/{category_id}/images/{image_id}", False),
+    ):
+        method = "post" if expect_file_required else "put"
+        req_body = schema["paths"][path][method]["requestBody"]
+        assert list(req_body["content"].keys()) == ["multipart/form-data"]
+
+        multipart_schema = req_body["content"]["multipart/form-data"]["schema"]
+        assert "allOf" not in multipart_schema
+        ref = multipart_schema["$ref"]
+        comp_name = ref.rsplit("/", 1)[-1]
+        comp = components[comp_name]
+        props = comp["properties"]
+
+        assert props["file"]["type"] == "string"
+        assert props["file"]["format"] == "binary"
+        assert "anyOf" not in props["file"]
+
+        assert props["is_primary"]["type"] == "boolean"
+        assert "anyOf" not in props["is_primary"]
+        assert props["sort_order"]["type"] == "integer"
+        assert "anyOf" not in props["sort_order"]
+
+        required = set(comp.get("required", []))
+        if expect_file_required:
+            assert "file" in required
+        else:
+            assert "file" not in required
+            assert req_body.get("required") is not True
+        assert "is_primary" not in required
+        assert "sort_order" not in required
+
+
+@pytest.mark.asyncio
+async def test_replace_product_image_all_combinations_and_failure_preservation(media_test_env):
+    session_factory, media_dir = media_test_env
+    ctx = await _seed_actors_and_catalog(session_factory)
+    prod_one = ctx["prod_one"]
+    admin_headers = ctx["admin_headers"]
+
+    png_a = _make_raster_bytes("PNG", (220, 20, 20))
+    webp_b = _make_raster_bytes("WEBP", (20, 220, 20))
+    jpeg_a2 = _make_raster_bytes("JPEG", (20, 20, 220))
+    png_b2 = _make_raster_bytes("PNG", (180, 180, 20))
+    webp_b3 = _make_raster_bytes("WEBP", (20, 180, 180))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        up_a = await client.post(
+            f"/admin/products/{prod_one.id}/images",
+            files={"file": ("a.png", png_a, "image/png")},
+            data={"sort_order": "0"},
+            headers=admin_headers,
+        )
+        up_b = await client.post(
+            f"/admin/products/{prod_one.id}/images",
+            files={"file": ("b.webp", webp_b, "image/webp")},
+            data={"is_primary": "false", "sort_order": "1"},
+            headers=admin_headers,
+        )
+        assert up_a.status_code == 201 and up_b.status_code == 201
+        img_a = up_a.json()
+        img_b = up_b.json()
+
+        # A. Replace image file only -> keeps is_primary and sort_order
+        old_b_file = media_dir / "products" / img_b["image_url"].rsplit("/", 1)[-1]
+        rep_file_only = await client.put(
+            f"/admin/products/{prod_one.id}/images/{img_b['id']}",
+            files={"file": ("b2.png", png_b2, "image/png")},
+            headers=admin_headers,
+        )
+        assert rep_file_only.status_code == 200
+        body_a = rep_file_only.json()
+        assert body_a["is_primary"] is False
+        assert body_a["sort_order"] == 1
+        assert body_a["content_type"] == "image/png"
+        b2_file = media_dir / "products" / body_a["image_url"].rsplit("/", 1)[-1]
+        assert b2_file.exists() and not old_b_file.exists()
+
+        # B. Change primary status only (no file) -> promotes img_b, preserves file
+        rep_primary_only = await client.put(
+            f"/admin/products/{prod_one.id}/images/{img_b['id']}",
+            data={"is_primary": "true"},
+            headers=admin_headers,
+        )
+        assert rep_primary_only.status_code == 200
+        assert rep_primary_only.json()["is_primary"] is True
+        assert rep_primary_only.json()["image_url"] == body_a["image_url"]
+        assert b2_file.exists()
+
+        # C. Change sort order only (no file)
+        rep_sort_only = await client.put(
+            f"/admin/products/{prod_one.id}/images/{img_b['id']}",
+            data={"sort_order": "2"},
+            headers=admin_headers,
+        )
+        assert rep_sort_only.status_code == 200
+        assert rep_sort_only.json()["sort_order"] == 2
+        assert rep_sort_only.json()["is_primary"] is True
+        assert b2_file.exists()
+
+        # D. Replace file and update primary status together
+        old_a_file = media_dir / "products" / img_a["image_url"].rsplit("/", 1)[-1]
+        rep_file_primary = await client.put(
+            f"/admin/products/{prod_one.id}/images/{img_a['id']}",
+            files={"file": ("a2.jpg", jpeg_a2, "image/jpeg")},
+            data={"is_primary": "true"},
+            headers=admin_headers,
+        )
+        assert rep_file_primary.status_code == 200
+        body_d = rep_file_primary.json()
+        assert body_d["is_primary"] is True
+        assert body_d["content_type"] == "image/jpeg"
+        a2_file = media_dir / "products" / body_d["image_url"].rsplit("/", 1)[-1]
+        assert a2_file.exists() and not old_a_file.exists()
+
+        # E. Replace file and update sort_order together
+        rep_file_sort = await client.put(
+            f"/admin/products/{prod_one.id}/images/{img_b['id']}",
+            files={"file": ("b3.webp", webp_b3, "image/webp")},
+            data={"sort_order": "5"},
+            headers=admin_headers,
+        )
+        assert rep_file_sort.status_code == 200
+        body_e = rep_file_sort.json()
+        assert body_e["sort_order"] == 5
+        assert body_e["content_type"] == "image/webp"
+        b3_file = media_dir / "products" / body_e["image_url"].rsplit("/", 1)[-1]
+        assert b3_file.exists() and not b2_file.exists()
+
+        # F. Update both metadata fields without uploading a file
+        rep_meta_only = await client.put(
+            f"/admin/products/{prod_one.id}/images/{img_b['id']}",
+            data={"is_primary": "true", "sort_order": "0"},
+            headers=admin_headers,
+        )
+        assert rep_meta_only.status_code == 200
+        assert rep_meta_only.json()["is_primary"] is True
+        assert rep_meta_only.json()["sort_order"] == 0
+        assert b3_file.exists()
+
+        # Invalid file format rejected and existing file preserved
+        invalid_rep = await client.put(
+            f"/admin/products/{prod_one.id}/images/{img_b['id']}",
+            files={"file": ("bad.svg", b"<svg></svg>", "image/svg+xml")},
+            headers=admin_headers,
+        )
+        assert invalid_rep.status_code == 415
+        assert b3_file.exists()
