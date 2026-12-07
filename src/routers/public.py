@@ -22,7 +22,9 @@ from ..schemas.media import (
 )
 from ..services.attribute_service import (
     build_public_product_attributes,
-    product_attribute_load_options,
+    product_relation_load_options,
+    resolve_item_category_fields,
+    resolve_item_primary_image_url,
 )
 
 router = APIRouter(prefix="/public", tags=["Public"])
@@ -39,24 +41,19 @@ def _resolve_primary_url(images: list, fallback_url: Optional[str] = None) -> Op
 
 def _build_public_product_response(item: Item) -> PublicProductResponse:
     images = list(item.images or [])
-    category_obj = item.category_rel
-    category_name = category_obj.name if category_obj is not None else item.category
-    category_details = (
-        PublicCategorySummary.model_validate(category_obj)
-        if category_obj is not None
-        else None
-    )
+    category_id, category_name, category_details = resolve_item_category_fields(item)
+    primary_url = resolve_item_primary_image_url(item)
     return PublicProductResponse(
         id=item.id,
         name=item.name,
         description=item.description,
         price=item.price,
-        category_id=item.category_id,
-        category=item.category if item.category is not None else category_name,
+        category_id=category_id,
+        category=category_name,
         category_name=category_name,
         category_details=category_details,
-        image=item.image,
-        primary_image_url=_resolve_primary_url(images, fallback_url=item.image),
+        image=primary_url,
+        primary_image_url=primary_url,
         images=[PublicImageResponse.model_validate(img) for img in images],
         attributes=build_public_product_attributes(item),
         is_featured=bool(item.is_featured),
@@ -67,22 +64,25 @@ def _build_public_product_response(item: Item) -> PublicProductResponse:
 def _build_public_category_response(category: Category) -> PublicCategoryResponse:
     images = list(category.images or [])
     products = sorted(list(category.products or []), key=lambda item: item.id)
-    product_summaries = [
-        PublicProductSummary(
-            id=item.id,
-            name=item.name,
-            description=item.description,
-            price=item.price,
-            category_id=item.category_id,
-            category=item.category if item.category is not None else category.name,
-            image=item.image,
-            primary_image_url=_resolve_primary_url(list(item.images or []), fallback_url=item.image),
-            is_featured=bool(item.is_featured),
-            attributes=build_public_product_attributes(item),
-            created_at=item.created_at,
+    product_summaries = []
+    for item in products:
+        primary_url = resolve_item_primary_image_url(item)
+        product_summaries.append(
+            PublicProductSummary(
+                id=item.id,
+                name=item.name,
+                description=item.description,
+                price=item.price,
+                category_id=item.category_id,
+                category=category.name,
+                category_name=category.name,
+                image=primary_url,
+                primary_image_url=primary_url,
+                is_featured=bool(item.is_featured),
+                attributes=build_public_product_attributes(item),
+                created_at=item.created_at,
+            )
         )
-        for item in products
-    ]
     return PublicCategoryResponse(
         id=category.id,
         name=category.name,
@@ -101,11 +101,7 @@ async def list_public_products(db: AsyncSession = Depends(get_db)):
     """
     result = await db.execute(
         select(Item)
-        .options(
-            selectinload(Item.images),
-            selectinload(Item.category_rel),
-            *product_attribute_load_options(),
-        )
+        .options(*product_relation_load_options())
         .order_by(Item.id.asc())
     )
     items = result.scalars().all()
@@ -119,11 +115,7 @@ async def get_public_product(product_id: int, db: AsyncSession = Depends(get_db)
     """
     result = await db.execute(
         select(Item)
-        .options(
-            selectinload(Item.images),
-            selectinload(Item.category_rel),
-            *product_attribute_load_options(),
-        )
+        .options(*product_relation_load_options())
         .where(Item.id == product_id)
     )
     item = result.scalars().first()

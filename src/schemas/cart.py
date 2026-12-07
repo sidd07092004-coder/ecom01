@@ -39,9 +39,12 @@ class CartItemInDB(CartItemBase):
     """
     id: int
     name: str
+    category_id: Optional[int] = None
     category: Optional[str] = None
+    category_name: Optional[str] = None
     price: float
     image: Optional[str] = None
+    primary_image_url: Optional[str] = None
     selected_attributes: List[SelectedAttributeSnapshot] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)

@@ -14,6 +14,8 @@ from ..schemas.cart import CartItemCreate, CartItemUpdate, CartItemInDB
 from ..dependencies import get_current_user
 from ..services.attribute_service import (
     canonical_selection_key,
+    resolve_item_category_fields,
+    resolve_item_primary_image_url,
     validate_and_build_cart_selection_snapshot,
 )
 from ..services.locking import lock_user_for_update
@@ -21,21 +23,45 @@ from ..services.locking import lock_user_for_update
 router = APIRouter(prefix="/cart", tags=["Cart"])
 
 
+def _cart_item_load_options() -> tuple:
+    return (
+        selectinload(CartItem.item).selectinload(Item.category_rel),
+        selectinload(CartItem.item).selectinload(Item.images),
+    )
+
+
+async def _reload_cart_item(db: AsyncSession, cart_item_id: int) -> CartItem:
+    return (
+        await db.execute(
+            select(CartItem)
+            .where(CartItem.id == cart_item_id)
+            .options(*_cart_item_load_options())
+            .execution_options(populate_existing=True)
+        )
+    ).scalars().first()
+
+
 def _build_cart_item_response(cart_item: CartItem) -> CartItemInDB:
-    """Serialize a CartItem with its related Item into CartItemInDB."""
+    """Serialize a CartItem using its product's Category relationship and primary image URL."""
     if cart_item.item is None or cart_item.item_id is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Related product not found",
         )
+    item = cart_item.item
+    category_id, category_name, _ = resolve_item_category_fields(item)
+    primary_url = resolve_item_primary_image_url(item)
     return CartItemInDB(
         id=cart_item.id,
         item_id=cart_item.item_id,
         quantity=cart_item.quantity,
-        name=cart_item.item.name,
-        category=cart_item.item.category,
-        price=cart_item.item.price,
-        image=cart_item.item.image,
+        name=item.name,
+        category_id=category_id,
+        category=category_name,
+        category_name=category_name,
+        price=item.price,
+        image=primary_url,
+        primary_image_url=primary_url,
         selected_attributes=cart_item.selected_attributes or [],
     )
 
@@ -51,7 +77,7 @@ async def get_cart(
     query = (
         select(CartItem)
         .where(CartItem.user_id == current_user.id)
-        .options(selectinload(CartItem.item))
+        .options(*_cart_item_load_options())
         .order_by(CartItem.id.asc())
     )
     result = await db.execute(query)
@@ -130,11 +156,8 @@ async def add_item_to_cart(
             matching_cart_item.quantity += item.quantity
             matching_cart_item.selected_attributes = selected_snapshot
             await db.commit()
-            await db.refresh(
-                matching_cart_item,
-                attribute_names=["id", "item_id", "quantity", "selected_attributes", "item"],
-            )
-            return _build_cart_item_response(matching_cart_item)
+            loaded_cart_item = await _reload_cart_item(db, matching_cart_item.id)
+            return _build_cart_item_response(loaded_cart_item)
 
         new_cart_item = CartItem(
             user_id=current_user.id,
@@ -144,11 +167,8 @@ async def add_item_to_cart(
         )
         db.add(new_cart_item)
         await db.commit()
-        await db.refresh(
-            new_cart_item,
-            attribute_names=["id", "item_id", "quantity", "selected_attributes", "item"],
-        )
-        return _build_cart_item_response(new_cart_item)
+        loaded_cart_item = await _reload_cart_item(db, new_cart_item.id)
+        return _build_cart_item_response(loaded_cart_item)
     except HTTPException:
         await db.rollback()
         raise
@@ -222,11 +242,8 @@ async def update_cart_line_by_id(
 
         cart_item.quantity = update_data.quantity
         await db.commit()
-        await db.refresh(
-            cart_item,
-            attribute_names=["id", "item_id", "quantity", "selected_attributes", "item"],
-        )
-        return _build_cart_item_response(cart_item)
+        loaded_cart_item = await _reload_cart_item(db, cart_item.id)
+        return _build_cart_item_response(loaded_cart_item)
     except HTTPException:
         await db.rollback()
         raise
@@ -339,11 +356,8 @@ async def update_cart_item(
 
         cart_item.quantity = update_data.quantity
         await db.commit()
-        await db.refresh(
-            cart_item,
-            attribute_names=["id", "item_id", "quantity", "selected_attributes", "item"],
-        )
-        return _build_cart_item_response(cart_item)
+        loaded_cart_item = await _reload_cart_item(db, cart_item.id)
+        return _build_cart_item_response(loaded_cart_item)
     except HTTPException:
         await db.rollback()
         raise

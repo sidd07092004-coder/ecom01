@@ -168,6 +168,7 @@ class PublicProductSummary(BaseModel):
     price: float
     category_id: Optional[int] = None
     category: Optional[str] = None
+    category_name: Optional[str] = None
     image: Optional[str] = None
     primary_image_url: Optional[str] = None
     is_featured: bool = False

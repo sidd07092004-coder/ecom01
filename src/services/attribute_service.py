@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from ..models.attribute import AttributeMaster, AttributeMasterValue, ProductAttributeValue
+from ..models.category import Category
 from ..models.item import Item
 from ..schemas.attribute import (
     AttributeMasterCreate,
@@ -29,7 +30,7 @@ from ..schemas.attribute import (
     PublicProductAttributeValueResponse,
 )
 from ..schemas.item import ItemInDBAdmin, ItemInDBPublic
-from ..schemas.media import PublicImageResponse
+from ..schemas.media import PublicCategorySummary, PublicImageResponse
 
 
 def product_attribute_load_options() -> tuple:
@@ -37,6 +38,57 @@ def product_attribute_load_options() -> tuple:
     return (
         selectinload(Item.attribute_mappings).selectinload(ProductAttributeValue.attribute),
         selectinload(Item.attribute_mappings).selectinload(ProductAttributeValue.attribute_value),
+    )
+
+
+def product_relation_load_options() -> tuple:
+    """SQLAlchemy selectinload options for loading product images, category relationship, and attributes."""
+    return (
+        selectinload(Item.images),
+        selectinload(Item.category_rel),
+        *product_attribute_load_options(),
+    )
+
+
+def resolve_item_primary_image_url(item: Item) -> Optional[str]:
+    """
+    Resolve effective primary image URL from uploaded ProductImage records,
+    falling back to legacy `Item.image` only when no uploaded ProductImage exists.
+    """
+    images = list(item.images or [])
+    if images:
+        primary = next((img for img in images if img.is_primary), None)
+        return primary.image_url if primary is not None else images[0].image_url
+    return item.image
+
+
+def resolve_item_category_fields(
+    item: Item,
+) -> Tuple[Optional[int], Optional[str], Optional[PublicCategorySummary]]:
+    """
+    Resolve `(category_id, category_name, category_details)` strictly from `Item.category_rel`.
+    Returns `(None, None, None)` when `category_id` is None rather than reading stale legacy `Item.category`.
+    """
+    if item.category_id is None or item.category_rel is None:
+        return None, None, None
+    category_obj = item.category_rel
+    return (
+        category_obj.id,
+        category_obj.name,
+        PublicCategorySummary.model_validate(category_obj),
+    )
+
+
+def apply_product_search_filter(query, q: Optional[str]):
+    """Filter product queries by name, description, or related Category name/slug."""
+    if not q or not q.strip():
+        return query
+    search_term = f"%{q.strip().lower()}%"
+    return query.outerjoin(Item.category_rel).where(
+        func.lower(func.coalesce(Item.name, "")).like(search_term)
+        | func.lower(func.coalesce(Item.description, "")).like(search_term)
+        | func.lower(func.coalesce(Category.name, "")).like(search_term)
+        | func.lower(func.coalesce(Category.slug, "")).like(search_term)
     )
 
 
@@ -780,40 +832,38 @@ def build_admin_product_attribute_mappings(item: Item) -> List[ProductAttributeM
     ]
 
 
-def build_item_public_response(item: Item) -> ItemInDBPublic:
-    """Serialize an Item into ItemInDBPublic with images and filtered active attributes."""
+def _build_base_item_response_fields(item: Item) -> dict:
     images = [PublicImageResponse.model_validate(img) for img in (item.images or [])]
-    return ItemInDBPublic(
-        id=item.id,
-        name=item.name,
-        image=item.image,
-        description=item.description,
-        price=item.price,
-        category=item.category,
-        category_id=item.category_id,
-        is_featured=bool(item.is_featured),
-        created_at=item.created_at,
-        images=images,
-        attributes=build_public_product_attributes(item),
-    )
+    primary_url = resolve_item_primary_image_url(item)
+    category_id, category_name, category_details = resolve_item_category_fields(item)
+    return {
+        "id": item.id,
+        "name": item.name,
+        "description": item.description,
+        "price": item.price,
+        "category_id": category_id,
+        "category": category_name,
+        "category_name": category_name,
+        "category_details": category_details,
+        "image": primary_url,
+        "primary_image_url": primary_url,
+        "images": images,
+        "attributes": build_public_product_attributes(item),
+        "is_featured": bool(item.is_featured),
+        "created_at": item.created_at,
+    }
+
+
+def build_item_public_response(item: Item) -> ItemInDBPublic:
+    """Serialize an Item into ItemInDBPublic with category_rel truth, images, and active attributes."""
+    return ItemInDBPublic(**_build_base_item_response_fields(item))
 
 
 def build_item_admin_response(item: Item) -> ItemInDBAdmin:
-    """Serialize an Item into ItemInDBAdmin with stock, active attributes, and full mappings."""
-    images = [PublicImageResponse.model_validate(img) for img in (item.images or [])]
+    """Serialize an Item into ItemInDBAdmin with stock, category_rel truth, images, and full mappings."""
     return ItemInDBAdmin(
-        id=item.id,
-        name=item.name,
-        image=item.image,
-        description=item.description,
-        price=item.price,
-        category=item.category,
-        category_id=item.category_id,
-        is_featured=bool(item.is_featured),
-        created_at=item.created_at,
+        **_build_base_item_response_fields(item),
         stock=item.stock,
-        images=images,
-        attributes=build_public_product_attributes(item),
         attribute_mappings=build_admin_product_attribute_mappings(item),
     )
 

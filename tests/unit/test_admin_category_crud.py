@@ -265,11 +265,11 @@ async def test_category_rename_syncs_products_delete_blocks_when_linked_and_prod
             )
         ).json()
 
-        # 1. Create product by category name -> links to Clothing
-        prod_a = await client.post(
+        # 1. Legacy category string on product create rejected; create by category_id -> links to Clothing
+        legacy_cat_create = await client.post(
             "/items/",
             json={
-                "name": "Kurta",
+                "name": "Legacy Kurta",
                 "description": "Silk kurta",
                 "price": 100.0,
                 "stock": 5,
@@ -277,11 +277,25 @@ async def test_category_rename_syncs_products_delete_blocks_when_linked_and_prod
             },
             headers=admin_headers,
         )
+        assert legacy_cat_create.status_code == 422
+
+        prod_a = await client.post(
+            "/items/",
+            json={
+                "name": "Kurta",
+                "description": "Silk kurta",
+                "price": 100.0,
+                "stock": 5,
+                "category_id": cat_a["id"],
+            },
+            headers=admin_headers,
+        )
         assert prod_a.status_code == 201
         assert prod_a.json()["category_id"] == cat_a["id"]
         assert prod_a.json()["category"] == "Clothing"
+        assert prod_a.json()["category_name"] == "Clothing"
 
-        # 2. Create product by category_id only -> resolves Clothing name
+        # 2. Create second product by category_id -> resolves Clothing name
         prod_b = await client.post(
             "/items/",
             json={
@@ -297,22 +311,21 @@ async def test_category_rename_syncs_products_delete_blocks_when_linked_and_prod
         assert prod_b.json()["category_id"] == cat_a["id"]
         assert prod_b.json()["category"] == "Clothing"
 
-        # 3. Conflicting category name + category_id rejected with 400
+        # 3. Nonexistent category_id rejected with 404
         bad_prod = await client.post(
             "/items/",
             json={
-                "name": "Conflict Item",
+                "name": "Missing Category Item",
                 "description": "Should fail",
                 "price": 10.0,
                 "stock": 2,
-                "category": "Ceramics",
-                "category_id": cat_a["id"],
+                "category_id": 999999,
             },
             headers=admin_headers,
         )
-        assert bad_prod.status_code == 400
+        assert bad_prod.status_code == 404
 
-        # Consistent category name + category_id succeeds
+        # Valid category_id for Ceramics succeeds
         prod_c = await client.post(
             "/items/",
             json={
@@ -320,7 +333,6 @@ async def test_category_rename_syncs_products_delete_blocks_when_linked_and_prod
                 "description": "Stoneware mug",
                 "price": 30.0,
                 "stock": 4,
-                "category": "Ceramics",
                 "category_id": cat_b["id"],
             },
             headers=admin_headers,
@@ -351,7 +363,7 @@ async def test_category_rename_syncs_products_delete_blocks_when_linked_and_prod
         assert blocked_del.status_code == 409
         assert "reassign" in blocked_del.json()["detail"].lower()
 
-        # 5. Renaming Clothing -> Fashion updates ALL linked products' category strings
+        # 5. Renaming Clothing -> Fashion updates linked products' category relationship responses & compatibility mirror
         renamed = await client.patch(
             f"/admin/categories/{cat_a['id']}",
             json={"name": "Fashion", "slug": "fashion"},
@@ -364,22 +376,31 @@ async def test_category_rename_syncs_products_delete_blocks_when_linked_and_prod
         got_b = (await client.get(f"/items/{prod_b.json()['id']}")).json()
         assert got_a["category_id"] == cat_a["id"]
         assert got_a["category"] == "Fashion"
+        assert got_a["category_name"] == "Fashion"
         assert got_b["category_id"] == cat_a["id"]
         assert got_b["category"] == "Fashion"
 
         # Cart continues working with renamed category
         cart_items = (await client.get("/cart/", headers=buyer_headers)).json()
         assert len(cart_items) == 1 and cart_items[0]["item_id"] == prod_a.json()["id"]
+        assert cart_items[0]["category"] == "Fashion"
+        assert cart_items[0]["category_id"] == cat_a["id"]
 
-        # 6. Conflicting PUT /items/{id} rejected with 400
+        # 6. PUT /items/{id} rejects legacy category string (422) and nonexistent category_id (404)
         bad_upd = await client.put(
             f"/items/{prod_a.json()['id']}",
             json={"category": "Ceramics", "category_id": cat_a["id"]},
             headers=admin_headers,
         )
-        assert bad_upd.status_code == 400
+        assert bad_upd.status_code == 422
+        missing_cat_upd = await client.put(
+            f"/items/{prod_a.json()['id']}",
+            json={"category_id": 999999},
+            headers=admin_headers,
+        )
+        assert missing_cat_upd.status_code == 404
 
-        # Reassign prod_a and clear prod_b category -> then delete Fashion category cleanly
+        # Reassign prod_a and clear prod_b category_id -> then delete Fashion category cleanly
         assert (
             await client.put(
                 f"/items/{prod_a.json()['id']}",
@@ -390,11 +411,13 @@ async def test_category_rename_syncs_products_delete_blocks_when_linked_and_prod
 
         cleared_b = await client.put(
             f"/items/{prod_b.json()['id']}",
-            json={"category": ""},
+            json={"category_id": None},
             headers=admin_headers,
         )
         assert cleared_b.status_code == 200
         assert cleared_b.json()["category"] is None
+        assert cleared_b.json()["category_name"] is None
+        assert cleared_b.json()["category_details"] is None
         assert cleared_b.json()["category_id"] is None
 
         # Now Fashion has 0 products -> DELETE succeeds and product image on prod_a stays intact!

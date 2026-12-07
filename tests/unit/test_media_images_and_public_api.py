@@ -488,9 +488,10 @@ async def test_public_endpoints_legacy_fallback_and_product_delete_cleanup(media
         assert by_id[prod_one.id]["category_id"] == cat_one.id
         assert by_id[prod_one.id]["category_details"]["name"] == "Wall Art"
         assert by_id[prod_one.id]["primary_image_url"] == prod_img_url
-        assert by_id[prod_one.id]["image"] == "https://legacy.example/fallback-sunset.jpg"
+        assert by_id[prod_one.id]["image"] == prod_img_url
         # Legacy fallback when no uploaded image exists
         assert by_id[prod_two.id]["primary_image_url"] == "https://legacy.example/fallback-owl.jpg"
+        assert by_id[prod_two.id]["image"] == "https://legacy.example/fallback-owl.jpg"
         assert by_id[prod_two.id]["images"] == []
 
         # Public product detail & product images

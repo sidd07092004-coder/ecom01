@@ -47,10 +47,9 @@ def sample_item_data():
         "name": "Test Product",
         "description": "A test product description",
         "price": 99.99,
-        "category": "Electronics",
+        "category_id": 1,
         "stock": 100,
         "is_featured": False,
-        "image": "https://example.com/image.jpg",
     }
 
 

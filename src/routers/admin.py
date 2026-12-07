@@ -29,8 +29,9 @@ from ..schemas.media import (
 from ..schemas.order import OrderInDB
 from ..schemas.user import UserInDB, UserUpdateAdmin
 from ..services.attribute_service import (
+    apply_product_search_filter,
     build_item_admin_response,
-    product_attribute_load_options,
+    product_relation_load_options,
 )
 from ..services.category_service import (
     category_name_exists,
@@ -140,17 +141,12 @@ async def search_admin_products(
     current_user: User = Depends(get_admin_user),
 ):
     """
-    Performs a case-insensitive search for items based on name, description, or category.
+    Performs a case-insensitive search for items based on name, description,
+    or related Category name/slug.
     Includes stock information and active/inactive attribute mappings, and is only accessible by admins.
     """
-    query = select(Item).options(selectinload(Item.images), *product_attribute_load_options())
-    if q:
-        search_term = f"%{q.lower()}%"
-        query = query.where(
-            func.lower(Item.name).like(search_term)
-            | func.lower(Item.description).like(search_term)
-            | func.lower(Item.category).like(search_term)
-        )
+    query = select(Item).options(*product_relation_load_options())
+    query = apply_product_search_filter(query, q).order_by(Item.id.asc())
 
     result = await db.execute(query)
     return [build_item_admin_response(item) for item in result.scalars().all()]

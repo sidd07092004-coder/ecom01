@@ -138,13 +138,25 @@ class TestItemSchemas:
         assert item.name == sample_item_data["name"]
         assert item.price == sample_item_data["price"]
         assert item.stock == sample_item_data["stock"]
+        assert item.category_id == sample_item_data["category_id"]
 
     def test_item_create_missing_required_fields(self):
-        """Test ItemCreate requires mandatory fields."""
+        """Test ItemCreate requires mandatory fields including category_id."""
         from src.schemas.item import ItemCreate
 
         with pytest.raises(ValidationError):
-            ItemCreate(name="Test")  # Missing price, category, stock
+            ItemCreate(name="Test")  # Missing price, category_id, stock
+        with pytest.raises(ValidationError):
+            ItemCreate(name="Test", price=10.0, stock=5)  # Missing category_id
+
+    def test_item_create_forbids_legacy_category_and_image_fields(self, sample_item_data):
+        """Test ItemCreate rejects deprecated category string and image URL fields."""
+        from src.schemas.item import ItemCreate
+
+        with pytest.raises(ValidationError):
+            ItemCreate(**{**sample_item_data, "category": "Wall Decor"})
+        with pytest.raises(ValidationError):
+            ItemCreate(**{**sample_item_data, "image": "https://example.com/old.jpg"})
 
     def test_item_create_negative_price_rejected(self, sample_item_data):
         """Test ItemCreate rejects negative price."""
@@ -157,13 +169,19 @@ class TestItemSchemas:
         assert item.price == -10.00  # Pydantic allows negative by default
 
     def test_item_update_partial_data(self):
-        """Test ItemUpdate allows partial updates."""
+        """Test ItemUpdate allows partial updates and forbids category/image fields."""
         from src.schemas.item import ItemUpdate
 
         update = ItemUpdate(name="Updated Name")
         assert update.name == "Updated Name"
         assert update.price is None
         assert update.stock is None
+        assert update.category_id is None
+
+        with pytest.raises(ValidationError):
+            ItemUpdate(category="Decor")
+        with pytest.raises(ValidationError):
+            ItemUpdate(image="https://example.com/old.jpg")
 
     def test_item_in_db_public_schema(self, sample_item_data):
         """Test ItemInDBPublic schema structure."""

@@ -91,7 +91,7 @@ docker rm -f jugnu-concurrency-test-pg
 #### Database Tables & Relationships
 
 - **`categories`**: Stores normalized categories (`id`, `name`, `slug`, `created_at`, `updated_at`) with case-insensitive uniqueness on `lower(name)` and unique `slug`.
-- **`items.category_id`**: Nullable foreign key (`ON DELETE SET NULL`) referencing `categories.id` (one Category -> many Products). Migration `h6c7d8e9f0a1` backfills categories using trimmed, case-insensitive matching while preserving every product's legacy `items.category` string. Creating or updating items via `/items/` synchronizes both `category` and `category_id` (and rejects conflicting `category` + `category_id` with `400`).
+- **`items.category_id`**: Foreign key (`ON DELETE SET NULL`) referencing `categories.id` (one Category -> many Products) and the authoritative source of truth for product categories across all GET, search, public, and cart APIs. Creating or updating items via `/items/` accepts `category_id` only (`category` and `image` fields are forbidden on create/update requests). Migration `h6c7d8e9f0a1` deterministically backfilled existing rows while preserving legacy compatibility columns.
 - **`product_images`** (`items.id` FK, `ON DELETE CASCADE`) and **`category_images`** (`categories.id` FK, `ON DELETE CASCADE`): Store metadata (`storage_key`, `original_filename`, `content_type`, `size_bytes`, `is_primary`, `sort_order`, `created_at`, `updated_at`) with partial unique indexes ensuring at most one primary image per product or category.
 
 #### Persistent Storage & Environment Variables
@@ -111,6 +111,23 @@ docker rm -f jugnu-concurrency-test-pg
 - `DELETE /admin/categories/{category_id}`: Returns `409` if products remain linked; otherwise deletes the category, its `category_images` rows, and its physical files (`204`).
 - `POST /admin/products/{product_id}/images` | `GET` | `PUT /{image_id}` | `DELETE /{image_id}`
 - `POST /admin/categories/{category_id}/images` | `GET` | `PUT /{image_id}` | `DELETE /{image_id}`
+
+#### Two-Step Product Create & Dedicated Image Upload Workflow
+
+1. **Create the product** (`POST /items/`) using an existing `category_id` (legacy `category` string and `image` URL fields are rejected with `422`):
+
+```json
+{
+  "name": "Decorative Wall Hanging",
+  "description": "Handcrafted decorative wall hanging",
+  "price": 1500,
+  "is_featured": false,
+  "stock": 20,
+  "category_id": 1
+}
+```
+
+2. **Upload primary and gallery images** (`POST /admin/products/{product_id}/images`, `multipart/form-data`): the first uploaded image automatically becomes primary; subsequent uploads preserve it unless `is_primary=true` is passed.
 
 Example `multipart/form-data` upload:
 
@@ -141,7 +158,7 @@ Example response (`201 Created`):
 
 #### Public Read-Only APIs (No Authentication)
 
-- `GET /public/products` and `GET /public/products/{product_id}` (returns category details, `images`, `primary_image_url` falling back to legacy `Item.image`, and never exposes `stock`).
+- `GET /public/products` and `GET /public/products/{product_id}` (returns authoritative `category_details`, `category`, `category_name` from `category_rel`, uploaded `images`, `primary_image_url`, and read-only `image` alias falling back to legacy `Item.image` only when no `ProductImage` rows exist; never exposes `stock`).
 - `GET /public/products/{product_id}/images`
 - `GET /public/categories` and `GET /public/categories/{category_id}` (returns `primary_image_url`, `images`, and associated `products`).
 - `GET /public/categories/{category_id}/images`

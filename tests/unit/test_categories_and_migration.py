@@ -175,7 +175,16 @@ async def test_items_create_and_update_synchronize_category_relationship(catalog
         transport=httpx.ASGITransport(app=app),
         base_url="http://test",
     ) as client:
-        # Multiple products with varied casing map to one Category record
+        # Create categories through dedicated category management first
+        cat_pottery = (
+            await client.post("/admin/categories", json={"name": "Pottery"}, headers=headers)
+        ).json()
+        cat_tableware = (
+            await client.post("/admin/categories", json={"name": "Tableware"}, headers=headers)
+        ).json()
+        pottery_id = cat_pottery["id"]
+
+        # Create products referencing category_id (no implicit category auto-creation)
         p1 = await client.post(
             "/items/",
             json={
@@ -183,8 +192,7 @@ async def test_items_create_and_update_synchronize_category_relationship(catalog
                 "description": "Ceramic vase",
                 "price": 120.0,
                 "stock": 5,
-                "category": "Pottery",
-                "image": "https://legacy.example/vase.jpg",
+                "category_id": pottery_id,
                 "is_featured": True,
             },
             headers=headers,
@@ -196,36 +204,45 @@ async def test_items_create_and_update_synchronize_category_relationship(catalog
                 "description": "Handmade bowl",
                 "price": 60.0,
                 "stock": 8,
-                "category": " pottery ",
-                "image": None,
+                "category_id": pottery_id,
                 "is_featured": False,
             },
             headers=headers,
         )
         assert p1.status_code == 201
         assert p2.status_code == 201
-        assert p1.json()["category_id"] == p2.json()["category_id"]
-        pottery_id = p1.json()["category_id"]
+        assert p1.json()["category_id"] == pottery_id
+        assert p2.json()["category_id"] == pottery_id
+        assert p1.json()["category_details"]["slug"] == "pottery"
+        assert p1.json()["images"] == []
+        assert p1.json()["primary_image_url"] is None
+        assert p1.json()["image"] is None
 
-        # Updating p2's category creates/links new Category while Pottery stays intact
+        # Updating p2's category_id moves Clay Bowl to Tableware while Pottery keeps Blue Vase
         upd = await client.put(
             f"/items/{p2.json()['id']}",
-            json={"category": "Tableware"},
+            json={"category_id": cat_tableware["id"]},
             headers=headers,
         )
         assert upd.status_code == 200
         assert upd.json()["category"] == "Tableware"
-        assert upd.json()["category_id"] != pottery_id
+        assert upd.json()["category_name"] == "Tableware"
+        assert upd.json()["category_id"] == cat_tableware["id"]
 
-        # Legacy endpoints continue working cleanly
+        # Product endpoints load authoritative Category data cleanly
         assert (await client.get("/items/products")).status_code == 200
-        assert (await client.get("/items/products/categories")).status_code == 200
-        assert (await client.get("/items/products/Pottery")).status_code == 200
+        assert (await client.get("/items/products/categories")).json() == ["Pottery", "Tableware"]
+        by_name = await client.get("/items/products/Pottery")
+        assert by_name.status_code == 200
+        assert [i["name"] for i in by_name.json()] == ["Blue Vase"]
+        by_slug = await client.get("/items/products/pottery")
+        assert by_slug.status_code == 200
+        assert [i["name"] for i in by_slug.json()] == ["Blue Vase"]
         assert (await client.get(f"/items/{p1.json()['id']}")).status_code == 200
         assert (await client.get("/items/homepage/latest")).status_code == 200
         assert (await client.get("/items/homepage/featured")).status_code == 200
         assert (await client.get("/items/admin_stock", headers=headers)).status_code == 200
-        assert (await client.get("/admin/products/search", headers=headers)).status_code == 200
+        assert (await client.get("/admin/products/search?q=tableware", headers=headers)).status_code == 200
 
     async with catalog_session_factory() as db:
         cats = (

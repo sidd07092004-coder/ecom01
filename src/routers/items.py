@@ -3,9 +3,10 @@
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from sqlalchemy import func
 
 from ..database import get_db
 from ..dependencies import get_admin_user
@@ -15,106 +16,59 @@ from ..models.item import Item
 from ..models.user import User
 from ..schemas.item import ItemCreate, ItemInDBAdmin, ItemInDBPublic, ItemUpdate
 from ..services.attribute_service import (
+    apply_product_search_filter,
     build_item_admin_response,
     build_item_public_response,
-    product_attribute_load_options,
+    product_relation_load_options,
 )
-from ..services.category_service import resolve_or_create_category
 from ..services.media_storage import delete_storage_file
 
 router = APIRouter(prefix="/items", tags=["Items"])
 
 
-async def _sync_item_category_fields(
-    db: AsyncSession,
-    *,
-    has_category_name: bool,
-    raw_category: Optional[str],
-    has_category_id: bool,
-    category_id: Optional[int],
-) -> tuple[Optional[str], Optional[int]]:
-    """Resolve and validate synchronized `(category_name, category_id)` values."""
-    cleaned_name = raw_category.strip() if isinstance(raw_category, str) else None
-    name_is_nonempty = bool(cleaned_name)
-
-    # Both name and ID provided -> validate consistency
-    if has_category_name and has_category_id:
-        if category_id is None and not name_is_nonempty:
-            return None, None
-        if category_id is None or not name_is_nonempty:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Provided category name and category_id are inconsistent.",
-            )
-        category_obj = (
-            await db.execute(select(Category).where(Category.id == category_id))
-        ).scalars().first()
-        if category_obj is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Category not found",
-            )
-        if category_obj.name.strip().lower() != cleaned_name.lower():
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Provided category name and category_id refer to different categories.",
-            )
-        return category_obj.name, category_obj.id
-
-    # Only category_id provided
-    if has_category_id:
-        if category_id is None:
-            return None, None
-        category_obj = (
-            await db.execute(select(Category).where(Category.id == category_id))
-        ).scalars().first()
-        if category_obj is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Category not found",
-            )
-        return category_obj.name, category_obj.id
-
-    # Only category name provided
-    if has_category_name:
-        if not name_is_nonempty:
-            return None, None
-        category_obj = await resolve_or_create_category(db, cleaned_name)
-        if category_obj is None:
-            return None, None
-        return category_obj.name, category_obj.id
-
-    return None, None
+async def _get_existing_category_or_404(db: AsyncSession, category_id: int) -> Category:
+    """Fetch an existing Category by ID or raise HTTP 404."""
+    category_obj = (
+        await db.execute(select(Category).where(Category.id == category_id))
+    ).scalars().first()
+    if category_obj is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Category not found",
+        )
+    return category_obj
 
 
-@router.post("/", response_model=ItemInDBPublic, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/",
+    response_model=ItemInDBPublic,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a new product linked to an existing Category ID",
+    responses={
+        401: {"description": "Authentication credentials were missing, invalid, or revoked"},
+        403: {"description": "Admin privileges required"},
+        404: {"description": "Referenced category_id does not exist"},
+        422: {"description": "Validation error (missing category_id or forbidden fields such as category/image)"},
+    },
+)
 async def create_item(
     item: ItemCreate,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_admin_user),
 ):
     """
-    Creates a new item and synchronizes its Category relationship. Only accessible by admins.
+    Create a new product using an existing `category_id`.
+    Images must be uploaded afterward via `POST /admin/products/{product_id}/images`.
     """
-    payload = item.model_dump()
-    raw_category = payload.pop("category", None)
-    category_id = payload.pop("category_id", None)
-
-    synced_name, synced_id = await _sync_item_category_fields(
-        db,
-        has_category_name="category" in item.model_fields_set and raw_category is not None,
-        raw_category=raw_category,
-        has_category_id="category_id" in item.model_fields_set and category_id is not None,
-        category_id=category_id,
-    )
-
-    new_item = Item(**payload, category=synced_name, category_id=synced_id)
+    category_obj = await _get_existing_category_or_404(db, item.category_id)
+    new_item = Item(**item.model_dump(), category=category_obj.name)
     db.add(new_item)
     await db.commit()
     created_item = (
         await db.execute(
             select(Item)
-            .options(selectinload(Item.images), *product_attribute_load_options())
+            .options(*product_relation_load_options())
+            .execution_options(populate_existing=True)
             .where(Item.id == new_item.id)
         )
     ).scalars().first()
@@ -124,16 +78,11 @@ async def create_item(
 @router.get("/products/search", response_model=List[ItemInDBPublic])
 async def search_products(q: Optional[str] = None, db: AsyncSession = Depends(get_db)):
     """
-    Performs a case-insensitive search for items based on name, description, or category.
+    Performs a case-insensitive search across product name, description,
+    and related Category name or slug.
     """
-    query = select(Item).options(selectinload(Item.images), *product_attribute_load_options())
-    if q:
-        search_term = f"%{q.lower()}%"
-        query = query.where(
-            func.lower(Item.name).like(search_term)
-            | func.lower(Item.description).like(search_term)
-            | func.lower(Item.category).like(search_term)
-        )
+    query = select(Item).options(*product_relation_load_options())
+    query = apply_product_search_filter(query, q).order_by(Item.id.asc())
 
     result = await db.execute(query)
     return [build_item_public_response(item) for item in result.scalars().all()]
@@ -145,9 +94,14 @@ async def get_all_items_with_stock(
     current_user: User = Depends(get_admin_user),
 ):
     """
-    Retrieves all items with their stock levels and active/inactive attribute mappings. Only accessible by admins.
+    Retrieves all items with their stock levels, category details, images, and attribute mappings.
+    Only accessible by admins.
     """
-    query = select(Item).options(selectinload(Item.images), *product_attribute_load_options())
+    query = (
+        select(Item)
+        .options(*product_relation_load_options())
+        .order_by(Item.id.asc())
+    )
     result = await db.execute(query)
     return [build_item_admin_response(item) for item in result.scalars().all()]
 
@@ -159,8 +113,8 @@ async def get_latest_items(db: AsyncSession = Depends(get_db)):
     """
     query = (
         select(Item)
-        .options(selectinload(Item.images), *product_attribute_load_options())
-        .order_by(Item.created_at.desc())
+        .options(*product_relation_load_options())
+        .order_by(Item.created_at.desc(), Item.id.desc())
         .limit(8)
     )
     result = await db.execute(query)
@@ -174,8 +128,9 @@ async def get_featured_items(db: AsyncSession = Depends(get_db)):
     """
     query = (
         select(Item)
-        .options(selectinload(Item.images), *product_attribute_load_options())
+        .options(*product_relation_load_options())
         .where(Item.is_featured == True)
+        .order_by(Item.id.asc())
         .limit(4)
     )
     result = await db.execute(query)
@@ -185,9 +140,13 @@ async def get_featured_items(db: AsyncSession = Depends(get_db)):
 @router.get("/products", response_model=List[ItemInDBPublic])
 async def get_all_products(db: AsyncSession = Depends(get_db)):
     """
-    Retrieves all products from the database.
+    Retrieves all products from the database with authoritative Category and image metadata.
     """
-    query = select(Item).options(selectinload(Item.images), *product_attribute_load_options())
+    query = (
+        select(Item)
+        .options(*product_relation_load_options())
+        .order_by(Item.id.asc())
+    )
     result = await db.execute(query)
     return [build_item_public_response(item) for item in result.scalars().all()]
 
@@ -195,22 +154,30 @@ async def get_all_products(db: AsyncSession = Depends(get_db)):
 @router.get("/products/categories", response_model=List[str])
 async def get_all_categories(db: AsyncSession = Depends(get_db)):
     """
-    Retrieves a list of all unique item categories.
+    Retrieves all category names from the `categories` table.
     """
-    query = select(Item.category).where(Item.category.is_not(None)).distinct()
+    query = select(Category.name).order_by(Category.name.asc(), Category.id.asc())
     result = await db.execute(query)
-    return result.scalars().all()
+    return list(result.scalars().all())
 
 
 @router.get("/products/{category}", response_model=List[ItemInDBPublic])
 async def get_products_by_category(category: str, db: AsyncSession = Depends(get_db)):
     """
-    Retrieves items by category.
+    Retrieves products matching a Category name or slug (case-insensitive) via `Category`.
     """
+    lowered = category.strip().lower()
+    if not lowered:
+        return []
     query = (
         select(Item)
-        .options(selectinload(Item.images), *product_attribute_load_options())
-        .where(Item.category == category)
+        .join(Item.category_rel)
+        .options(*product_relation_load_options())
+        .where(
+            (func.lower(Category.name) == lowered)
+            | (func.lower(Category.slug) == lowered)
+        )
+        .order_by(Item.id.asc())
     )
     result = await db.execute(query)
     return [build_item_public_response(item) for item in result.scalars().all()]
@@ -223,7 +190,7 @@ async def get_product_by_id(item_id: int, db: AsyncSession = Depends(get_db)):
     """
     query = (
         select(Item)
-        .options(selectinload(Item.images), *product_attribute_load_options())
+        .options(*product_relation_load_options())
         .where(Item.id == item_id)
     )
     result = await db.execute(query)
@@ -236,7 +203,17 @@ async def get_product_by_id(item_id: int, db: AsyncSession = Depends(get_db)):
     return build_item_public_response(item)
 
 
-@router.put("/{item_id}", response_model=ItemInDBPublic)
+@router.put(
+    "/{item_id}",
+    response_model=ItemInDBPublic,
+    summary="Partially update product fields and/or category_id",
+    responses={
+        401: {"description": "Authentication credentials were missing, invalid, or revoked"},
+        403: {"description": "Admin privileges required"},
+        404: {"description": "Product or referenced category_id not found"},
+        422: {"description": "Validation error (forbidden fields such as category/image or null scalars)"},
+    },
+)
 async def update_item(
     item_id: int,
     item: ItemUpdate,
@@ -244,11 +221,12 @@ async def update_item(
     current_user: User = Depends(get_admin_user),
 ):
     """
-    Updates an existing item by ID and synchronizes its Category relationship. Only accessible by admins.
+    Partially updates an existing product by ID. Only accessible by admins.
+    When `category_id` is supplied, validates the referenced Category exists (or clears when explicit null).
     """
     query = (
         select(Item)
-        .options(selectinload(Item.images), *product_attribute_load_options())
+        .options(*product_relation_load_options())
         .where(Item.id == item_id)
     )
     result = await db.execute(query)
@@ -260,30 +238,27 @@ async def update_item(
         )
 
     update_data = item.model_dump(exclude_unset=True)
-    has_category_name = "category" in update_data
-    raw_category = update_data.pop("category", None)
     has_category_id = "category_id" in update_data
-    explicit_category_id = update_data.pop("category_id", None)
+    target_category_id = update_data.pop("category_id", None)
 
     for key, value in update_data.items():
         setattr(db_item, key, value)
 
-    if has_category_name or has_category_id:
-        synced_name, synced_id = await _sync_item_category_fields(
-            db,
-            has_category_name=has_category_name,
-            raw_category=raw_category,
-            has_category_id=has_category_id,
-            category_id=explicit_category_id,
-        )
-        db_item.category = synced_name
-        db_item.category_id = synced_id
+    if has_category_id:
+        if target_category_id is None:
+            db_item.category_id = None
+            db_item.category = None
+        else:
+            category_obj = await _get_existing_category_or_404(db, target_category_id)
+            db_item.category_id = category_obj.id
+            db_item.category = category_obj.name
 
     await db.commit()
     updated_item = (
         await db.execute(
             select(Item)
-            .options(selectinload(Item.images), *product_attribute_load_options())
+            .options(*product_relation_load_options())
+            .execution_options(populate_existing=True)
             .where(Item.id == item_id)
         )
     ).scalars().first()

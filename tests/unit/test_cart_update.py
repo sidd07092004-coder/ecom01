@@ -11,7 +11,7 @@ from src.auth.hashing import hash_password
 from src.auth.jwt_handler import create_access_token
 from src.database import Base, get_db
 from src.main import app
-from src.models import CartItem, Item, User
+from src.models import CartItem, Category, Item, User
 
 
 @pytest_asyncio.fixture
@@ -53,15 +53,19 @@ async def _seed_user_and_item(session_factory):
             Phone_Number="5553334444",
             is_admin=False,
         )
+        cat = Category(name="Electronics", slug="electronics")
+        db.add_all([user_a, user_b, cat])
+        await db.flush()
         item = Item(
             name="Test Product",
             description="Handcrafted artwork",
             price=99.99,
             stock=10,
-            category="Electronics",
+            category="Stale Legacy String",
+            category_id=cat.id,
             image="https://example.com/image.jpg",
         )
-        db.add_all([user_a, user_b, item])
+        db.add(item)
         await db.commit()
         await db.refresh(user_a)
         await db.refresh(user_b)
@@ -101,9 +105,12 @@ async def test_put_cart_updates_quantity_and_returns_cart_item_in_db(cart_db_ses
         "item_id": item.id,
         "quantity": 5,
         "name": "Test Product",
+        "category_id": item.category_id,
         "category": "Electronics",
+        "category_name": "Electronics",
         "price": 99.99,
         "image": "https://example.com/image.jpg",
+        "primary_image_url": "https://example.com/image.jpg",
         "selected_attributes": [],
     }
     assert get_resp.status_code == 200
