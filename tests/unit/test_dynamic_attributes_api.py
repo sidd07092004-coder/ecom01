@@ -964,6 +964,7 @@ async def test_cart_and_order_integration_merge_stock_validation_and_historical_
         assert hist_order.status_code == 200
         hist_items = hist_order.json()["items"]
         candle_line_3 = next(i for i in hist_items if i["item_id"] == prod_candle.id and i["quantity"] == 3)
+        assert candle_line_3["product_id"] == candle_line_3["item_id"] == prod_candle.id
         assert candle_line_3["selected_attributes"] == [
             {
                 "attribute_id": color["id"],

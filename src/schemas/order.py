@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from .attribute import SelectedAttributeSnapshot
 
@@ -20,10 +20,16 @@ class OrderItemBase(BaseModel):
 
 class OrderItemOut(BaseModel):
     """
-    Pydantic schema for a detailed order item, including the item name and selected attributes snapshot.
+    Pydantic schema for a detailed order item, including item_id, product_id,
+    item_name, quantity, purchase price, and selected attributes snapshot.
     """
     order_id: int
     item_id: int
+    product_id: int = Field(
+        ...,
+        validation_alias=AliasChoices("product_id", "item_id"),
+        description="Product ID referencing items.id (always equals item_id)",
+    )
     item_name: Optional[str]
     quantity: int
     price_at_time_of_purchase: float
