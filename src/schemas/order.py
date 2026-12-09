@@ -1,8 +1,12 @@
 # src/schemas/order.py
 
-from pydantic import BaseModel
 from datetime import datetime
 from typing import List, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from .attribute import SelectedAttributeSnapshot
+
 
 class OrderItemBase(BaseModel):
     """
@@ -13,18 +17,25 @@ class OrderItemBase(BaseModel):
     item_name: Optional[str]
     price_at_time_of_purchase: float
 
+
 class OrderItemOut(BaseModel):
     """
-    Pydantic schema for a detailed order item, including the item name.
+    Pydantic schema for a detailed order item, including the item name and selected attributes snapshot.
     """
     order_id: int
     item_id: int
     item_name: Optional[str]
     quantity: int
     price_at_time_of_purchase: float
+    selected_attributes: List[SelectedAttributeSnapshot] = Field(default_factory=list)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("selected_attributes", mode="before")
+    @classmethod
+    def _coerce_null_selected_attributes(cls, value):
+        return [] if value is None else value
+
 
 class OrderInDB(BaseModel):
     """
@@ -38,5 +49,4 @@ class OrderInDB(BaseModel):
     created_at: datetime
     items: List[OrderItemOut] = []
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

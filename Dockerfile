@@ -12,4 +12,7 @@ COPY . .
 
 EXPOSE 4001
 
-CMD ["sh", "-c", "alembic upgrade head && exec uvicorn src.main:app --host 0.0.0.0 --port 4001"]
+RUN mkdir -p /app/media/products /app/media/categories && chmod +x scripts/entrypoint.sh
+
+ENTRYPOINT ["./scripts/entrypoint.sh"]
+CMD ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "4001"]

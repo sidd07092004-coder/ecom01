@@ -1,8 +1,9 @@
 # src/models/order.py
 
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey
+from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, JSON
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship
-from sqlalchemy.sql import func
+from sqlalchemy.sql import func, text
 from ..database import Base
 
 class Order(Base):
@@ -33,6 +34,12 @@ class OrderItem(Base):
     item_id = Column(Integer, ForeignKey("items.id"))
     quantity = Column(Integer)
     price_at_time_of_purchase = Column(Float)
+    selected_attributes = Column(
+        JSON().with_variant(JSONB(), "postgresql"),
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+    )
 
     # Relationships
     order = relationship("Order", back_populates="items")

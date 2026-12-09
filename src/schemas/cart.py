@@ -1,10 +1,12 @@
 # src/schemas/cart.py
 
-from pydantic import BaseModel
-from datetime import datetime
-#from .item import ItemInDB
 from typing import List, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from .attribute import CartAttributeSelectionCreate, SelectedAttributeSnapshot
 from .item import ItemInCartResponse
+
 
 class CartItemBase(BaseModel):
     """
@@ -18,7 +20,11 @@ class CartItemCreate(CartItemBase):
     """
     Pydantic schema for adding a new item to the cart.
     """
-    pass
+    selected_attributes: Optional[List[CartAttributeSelectionCreate]] = Field(
+        default=None,
+        description="Optional customer-selected DROPDOWN options and TEXTBOX inputs",
+    )
+
 
 class CartItemUpdate(BaseModel):
     """
@@ -26,23 +32,28 @@ class CartItemUpdate(BaseModel):
     """
     quantity: int
 
+
 class CartItemInDB(CartItemBase):
     """
     Pydantic schema for a cart item as it appears in the database.
     """
     id: int
     name: str
-    category: str
+    category_id: Optional[int] = None
+    category: Optional[str] = None
+    category_name: Optional[str] = None
     price: float
     image: Optional[str] = None
-    #user_id: int
-    #created_at: datetime
-    
-    # This is the key change: a nested Pydantic model for the related item.
-    #item: ItemInCartResponse
+    primary_image_url: Optional[str] = None
+    selected_attributes: List[SelectedAttributeSnapshot] = Field(default_factory=list)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("selected_attributes", mode="before")
+    @classmethod
+    def _coerce_null_selected_attributes(cls, value):
+        return [] if value is None else value
+
 
 class CartInDB(BaseModel):
     """

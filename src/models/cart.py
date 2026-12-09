@@ -1,8 +1,9 @@
 # src/models/cart.py
 
-from sqlalchemy import Column, Integer, ForeignKey, DateTime, String, Float
+from sqlalchemy import Column, Integer, ForeignKey, DateTime, String, Float, JSON
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship
-from sqlalchemy.sql import func
+from sqlalchemy.sql import func, text
 from ..database import Base
 
 class CartItem(Base):
@@ -15,6 +16,12 @@ class CartItem(Base):
     user_id = Column(Integer, ForeignKey("users.id"))
     item_id = Column(Integer, ForeignKey("items.id"))
     quantity = Column(Integer, default=1)
+    selected_attributes = Column(
+        JSON().with_variant(JSONB(), "postgresql"),
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+    )
     created_at = Column(DateTime, server_default=func.now())
 
     # Relationships

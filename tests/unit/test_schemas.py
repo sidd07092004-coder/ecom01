@@ -52,7 +52,7 @@ class TestUserSchemas:
             UserLogin(email="not-an-email", password="password123")
 
     def test_user_in_db_schema(self):
-        """Test UserInDB schema structure."""
+        """Test UserInDB schema handles both populated and nullable DB columns safely."""
         from src.schemas.user import UserInDB
 
         user_data = {
@@ -70,6 +70,19 @@ class TestUserSchemas:
         user = UserInDB(**user_data)
         assert user.id == 1
         assert user.is_admin is False
+        assert user.Phone_Number == "1234567890"
+
+        nullable_user = UserInDB(
+            id=2,
+            email="admin@example.com",
+            is_admin=None,
+            created_at=None,
+            Name="Seeded Admin",
+            Phone_Number=None,
+        )
+        assert nullable_user.Phone_Number is None
+        assert nullable_user.created_at is None
+        assert nullable_user.is_admin is False
 
     def test_token_schema(self):
         """Test Token schema structure."""
@@ -92,6 +105,40 @@ class TestUserSchemas:
         update = UserUpdateAdmin(is_admin=True)
         assert update.is_admin is True
 
+    def test_user_update_partial_fields_and_validation(self):
+        """Test UserUpdate allows single-field partial updates and rejects blank/null Name/email."""
+        from src.schemas.user import UserUpdate
+
+        only_name = UserUpdate(Name="  Alice  ")
+        assert only_name.model_dump(exclude_unset=True) == {"Name": "Alice"}
+
+        only_email = UserUpdate(email="new@example.com")
+        assert only_email.model_dump(exclude_unset=True) == {"email": "new@example.com"}
+
+        only_phone = UserUpdate(Phone_Number="9876543210")
+        assert only_phone.model_dump(exclude_unset=True) == {"Phone_Number": "9876543210"}
+
+        clear_phone = UserUpdate(Phone_Number=None)
+        assert clear_phone.model_dump(exclude_unset=True) == {"Phone_Number": None}
+
+        with pytest.raises(ValidationError):
+            UserUpdate(Name=None)
+        with pytest.raises(ValidationError):
+            UserUpdate(Name="   ")
+        with pytest.raises(ValidationError):
+            UserUpdate(email=None)
+        with pytest.raises(ValidationError):
+            UserUpdate(email="bad-email")
+
+    def test_user_update_password_requires_both_fields(self):
+        """Test UserUpdatePassword continues to require old_password and new_password."""
+        from src.schemas.user import UserUpdatePassword
+
+        with pytest.raises(ValidationError):
+            UserUpdatePassword(new_password="NewPassword123")
+        with pytest.raises(ValidationError):
+            UserUpdatePassword(old_password="OldPassword123")
+
 
 class TestItemSchemas:
     """Tests for Item-related Pydantic schemas."""
@@ -104,13 +151,25 @@ class TestItemSchemas:
         assert item.name == sample_item_data["name"]
         assert item.price == sample_item_data["price"]
         assert item.stock == sample_item_data["stock"]
+        assert item.category_id == sample_item_data["category_id"]
 
     def test_item_create_missing_required_fields(self):
-        """Test ItemCreate requires mandatory fields."""
+        """Test ItemCreate requires mandatory fields including category_id."""
         from src.schemas.item import ItemCreate
 
         with pytest.raises(ValidationError):
-            ItemCreate(name="Test")  # Missing price, category, stock
+            ItemCreate(name="Test")  # Missing price, category_id, stock
+        with pytest.raises(ValidationError):
+            ItemCreate(name="Test", price=10.0, stock=5)  # Missing category_id
+
+    def test_item_create_forbids_legacy_category_and_image_fields(self, sample_item_data):
+        """Test ItemCreate rejects deprecated category string and image URL fields."""
+        from src.schemas.item import ItemCreate
+
+        with pytest.raises(ValidationError):
+            ItemCreate(**{**sample_item_data, "category": "Wall Decor"})
+        with pytest.raises(ValidationError):
+            ItemCreate(**{**sample_item_data, "image": "https://example.com/old.jpg"})
 
     def test_item_create_negative_price_rejected(self, sample_item_data):
         """Test ItemCreate rejects negative price."""
@@ -123,13 +182,19 @@ class TestItemSchemas:
         assert item.price == -10.00  # Pydantic allows negative by default
 
     def test_item_update_partial_data(self):
-        """Test ItemUpdate allows partial updates."""
+        """Test ItemUpdate allows partial updates and forbids category/image fields."""
         from src.schemas.item import ItemUpdate
 
         update = ItemUpdate(name="Updated Name")
         assert update.name == "Updated Name"
         assert update.price is None
         assert update.stock is None
+        assert update.category_id is None
+
+        with pytest.raises(ValidationError):
+            ItemUpdate(category="Decor")
+        with pytest.raises(ValidationError):
+            ItemUpdate(image="https://example.com/old.jpg")
 
     def test_item_in_db_public_schema(self, sample_item_data):
         """Test ItemInDBPublic schema structure."""
