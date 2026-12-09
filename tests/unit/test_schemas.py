@@ -271,15 +271,32 @@ class TestOrderSchemas:
         assert order.status == "pending"
 
     def test_order_item_out_schema(self):
-        """Test OrderItemOut schema structure."""
+        """Test OrderItemOut maps item_id and product_id consistently and handles nullable selected_attributes."""
+        from types import SimpleNamespace
         from src.schemas.order import OrderItemOut
 
         order_item = OrderItemOut(
             order_id=1,
-            item_id=1,
+            item_id=15,
             item_name="Test Product",
             quantity=2,
             price_at_time_of_purchase=49.99,
         )
+        assert order_item.item_id == 15
+        assert order_item.product_id == 15
         assert order_item.quantity == 2
         assert order_item.price_at_time_of_purchase == 49.99
+        assert order_item.selected_attributes == []
+
+        orm_like = SimpleNamespace(
+            order_id=1,
+            item_id=42,
+            item_name="Legacy Row",
+            quantity=1,
+            price_at_time_of_purchase=199.0,
+            selected_attributes=None,
+        )
+        validated = OrderItemOut.model_validate(orm_like)
+        assert validated.item_id == 42
+        assert validated.product_id == 42
+        assert validated.selected_attributes == []

@@ -227,6 +227,7 @@ async def test_get_orders_all_returns_all_customers_orders_sorted_and_preserves_
         assert by_id[order_a["id"]]["total_price"] == 1200.0
         assert len(by_id[order_a["id"]]["items"]) == 1
         assert by_id[order_a["id"]]["items"][0]["item_id"] == item_vase.id
+        assert by_id[order_a["id"]]["items"][0]["product_id"] == item_vase.id
         assert by_id[order_a["id"]]["items"][0]["quantity"] == 2
         assert by_id[order_a["id"]]["items"][0]["selected_attributes"][0]["value"] == "Antique"
 
@@ -234,6 +235,7 @@ async def test_get_orders_all_returns_all_customers_orders_sorted_and_preserves_
         assert by_id[order_b["id"]]["total_price"] == 1200.0
         assert len(by_id[order_b["id"]]["items"]) == 1
         assert by_id[order_b["id"]]["items"][0]["item_id"] == item_lamp.id
+        assert by_id[order_b["id"]]["items"][0]["product_id"] == item_lamp.id
         assert by_id[order_b["id"]]["items"][0]["selected_attributes"] == []
 
         assert by_id[order_a2["id"]]["user_id"] == cust_a.id
@@ -286,3 +288,270 @@ async def test_get_orders_all_returns_all_customers_orders_sorted_and_preserves_
             order_b["id"],
             order_a2["id"],
         }
+
+
+@pytest.mark.asyncio
+async def test_order_item_product_id_and_attribute_snapshot_end_to_end(orders_listing_env):
+    """
+    End-to-end verification of product creation -> DROPDOWN & TEXTBOX attribute configuration ->
+    cart variants -> checkout snapshot copy -> POST/GET/all order responses -> historical immutability.
+    """
+    from src.models import OrderItem
+
+    session_factory = orders_listing_env
+    ctx = await _seed_actors_and_catalog(session_factory)
+    admin_headers = ctx["admin_headers"]
+    cust_a_headers = ctx["cust_a_headers"]
+    cust_b_headers = ctx["cust_b_headers"]
+    cust_a = ctx["cust_a"]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        cat_resp = await client.post(
+            "/admin/categories",
+            json={"name": "Candles & Fragrance"},
+            headers=admin_headers,
+        )
+        assert cat_resp.status_code == 201
+        cat_id = cat_resp.json()["id"]
+
+        # 1. Create product + secondary no-attribute product
+        candle = (
+            await client.post(
+                "/items/",
+                json={
+                    "name": "Custom Gift Candle",
+                    "description": "Soy wax candle",
+                    "price": 750.0,
+                    "stock": 10,
+                    "category_id": cat_id,
+                },
+                headers=admin_headers,
+            )
+        ).json()
+        plain_mug = (
+            await client.post(
+                "/items/",
+                json={
+                    "name": "Plain Ceramic Mug",
+                    "description": "Unattributed mug",
+                    "price": 350.0,
+                    "stock": 10,
+                    "category_id": cat_id,
+                },
+                headers=admin_headers,
+            )
+        ).json()
+
+        # 2-6. Configure Color (Red, Black) DROPDOWN + Personalized Message TEXTBOX and map to candle
+        attr_color = (
+            await client.post(
+                "/admin/attributes",
+                json={"attribute_name": "Color", "type": "DROPDOWN"},
+                headers=admin_headers,
+            )
+        ).json()
+        val_red = (
+            await client.post(
+                f"/admin/attributes/{attr_color['id']}/values",
+                json={"value": "Red"},
+                headers=admin_headers,
+            )
+        ).json()
+        val_black = (
+            await client.post(
+                f"/admin/attributes/{attr_color['id']}/values",
+                json={"value": "Black"},
+                headers=admin_headers,
+            )
+        ).json()
+        attr_msg = (
+            await client.post(
+                "/admin/attributes",
+                json={"attribute_name": "Personalized Message", "type": "TEXTBOX"},
+                headers=admin_headers,
+            )
+        ).json()
+
+        map_ids = []
+        for payload in (
+            {"attribute_master_id": attr_color["id"], "value_id": val_red["id"]},
+            {"attribute_master_id": attr_color["id"], "value_id": val_black["id"]},
+            {"attribute_master_id": attr_msg["id"], "value_id": None},
+        ):
+            m = await client.post(
+                f"/admin/products/{candle['id']}/attributes",
+                json=payload,
+                headers=admin_headers,
+            )
+            assert m.status_code == 201
+            map_ids.append(m.json()["id"])
+
+        # 7. Add cart line 1 (Color=Red + Message="Happy Birthday"), cart line 2 (Color=Black), cart line 3 (plain_mug)
+        assert (
+            await client.post(
+                "/cart/",
+                json={
+                    "item_id": candle["id"],
+                    "quantity": 1,
+                    "selected_attributes": [
+                        {"attribute_id": attr_color["id"], "value_id": val_red["id"]},
+                        {"attribute_id": attr_msg["id"], "text_value": "Happy Birthday"},
+                    ],
+                },
+                headers=cust_a_headers,
+            )
+        ).status_code == 201
+        assert (
+            await client.post(
+                "/cart/",
+                json={
+                    "item_id": candle["id"],
+                    "quantity": 2,
+                    "selected_attributes": [
+                        {"attribute_id": attr_color["id"], "value_id": val_black["id"]},
+                    ],
+                },
+                headers=cust_a_headers,
+            )
+        ).status_code == 201
+        assert (
+            await client.post(
+                "/cart/",
+                json={"item_id": plain_mug["id"], "quantity": 1},
+                headers=cust_a_headers,
+            )
+        ).status_code == 201
+
+        # 8. Place order -> verify POST /orders/ includes product_id == item_id and snapshots
+        placed_resp = await client.post("/orders/", headers=cust_a_headers)
+        assert placed_resp.status_code == 201
+        placed = placed_resp.json()
+        order_id = placed["id"]
+        assert len(placed["items"]) == 3
+        for oi in placed["items"]:
+            assert oi["product_id"] == oi["item_id"]
+
+        # 15. Seed an older historical order item row without attribute selection
+        async with session_factory() as db:
+            legacy_order = Order(user_id=cust_a.id, status="Delivered", total_price=350.0)
+            db.add(legacy_order)
+            await db.flush()
+            legacy_oi = OrderItem(
+                order_id=legacy_order.id,
+                item_id=plain_mug["id"],
+                item_name=plain_mug["name"],
+                quantity=1,
+                price_at_time_of_purchase=350.0,
+                selected_attributes=[],
+            )
+            db.add(legacy_oi)
+            await db.commit()
+            legacy_order_id = legacy_order.id
+
+        # 16. Mutate, deactivate, delete mappings, and hard-delete source attribute AFTER checkout
+        assert (
+            await client.patch(
+                f"/admin/attributes/{attr_color['id']}",
+                json={"attribute_name": "Wax Color", "is_active": False},
+                headers=admin_headers,
+            )
+        ).status_code == 200
+        assert (
+            await client.patch(
+                f"/admin/attribute-values/{val_red['id']}",
+                json={"value": "Crimson", "is_active": False},
+                headers=admin_headers,
+            )
+        ).status_code == 200
+        for mid in map_ids:
+            assert (
+                await client.delete(
+                    f"/admin/product-attribute-values/{mid}", headers=admin_headers
+                )
+            ).status_code == 204
+        assert (
+            await client.delete(
+                f"/admin/attributes/{attr_msg['id']}", headers=admin_headers
+            )
+        ).status_code == 204
+        assert (
+            await client.delete(
+                f"/admin/attributes/{attr_color['id']}", headers=admin_headers
+            )
+        ).status_code == 204
+
+        expected_red_birthday = [
+            {
+                "attribute_id": attr_color["id"],
+                "attribute_name": "Color",
+                "type": "DROPDOWN",
+                "value_id": val_red["id"],
+                "value": "Red",
+            },
+            {
+                "attribute_id": attr_msg["id"],
+                "attribute_name": "Personalized Message",
+                "type": "TEXTBOX",
+                "text_value": "Happy Birthday",
+            },
+        ]
+        expected_black = [
+            {
+                "attribute_id": attr_color["id"],
+                "attribute_name": "Color",
+                "type": "DROPDOWN",
+                "value_id": val_black["id"],
+                "value": "Black",
+            }
+        ]
+
+        # 9-14. Verify GET /orders/{order_id}, GET /orders/, GET /orders/all, GET /admin/orders/search
+        for endpoint, headers in (
+            (f"/orders/{order_id}", cust_a_headers),
+            ("/orders/", cust_a_headers),
+            ("/orders/all", admin_headers),
+            ("/admin/orders/search", admin_headers),
+        ):
+            r = await client.get(endpoint, headers=headers)
+            assert r.status_code == 200
+            payload = r.json()
+            order_obj = payload if isinstance(payload, dict) else next(o for o in payload if o["id"] == order_id)
+            items = order_obj["items"]
+            assert len(items) == 3
+            for oi in items:
+                assert oi["product_id"] == oi["item_id"]
+
+            line_red = next(i for i in items if i["item_id"] == candle["id"] and i["quantity"] == 1)
+            line_black = next(i for i in items if i["item_id"] == candle["id"] and i["quantity"] == 2)
+            line_mug = next(i for i in items if i["item_id"] == plain_mug["id"])
+            assert line_red["product_id"] == candle["id"]
+            assert line_red["selected_attributes"] == expected_red_birthday
+            assert line_black["product_id"] == candle["id"]
+            assert line_black["selected_attributes"] == expected_black
+            assert line_mug["product_id"] == plain_mug["id"]
+            assert line_mug["selected_attributes"] == []
+
+        # Legacy no-selection order returns selected_attributes=[] and product_id == item_id
+        hist_legacy = await client.get(f"/orders/{legacy_order_id}", headers=cust_a_headers)
+        assert hist_legacy.status_code == 200
+        assert hist_legacy.json()["items"][0]["item_id"] == plain_mug["id"]
+        assert hist_legacy.json()["items"][0]["product_id"] == plain_mug["id"]
+        assert hist_legacy.json()["items"][0]["selected_attributes"] == []
+
+        # 17. Customer B cannot read Customer A's order -> 404
+        assert (await client.get(f"/orders/{order_id}", headers=cust_b_headers)).status_code == 404
+
+
+def test_order_item_out_openapi_schema_includes_product_id_and_selected_attributes():
+    app.openapi_schema = None
+    schema = app.openapi()
+    order_item_schema = schema["components"]["schemas"]["OrderItemOut"]
+    props = order_item_schema["properties"]
+    assert "item_id" in props
+    assert "product_id" in props
+    assert "selected_attributes" in props
+    assert props["product_id"]["type"] == "integer"
+    assert {"item_id", "product_id"}.issubset(set(order_item_schema.get("required", [])))
